@@ -15,6 +15,8 @@ export interface DeskPolicy {
   opt_in_keywords?: string;
   /** 1 = a customer reply stops the active sequence (migration 006). */
   stop_sequence_on_reply?: number;
+  /** Source for leads created from WhatsApp (migration 008). */
+  default_inbound_source?: string | null;
   updated_at: number;
 }
 

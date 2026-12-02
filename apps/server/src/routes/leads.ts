@@ -2,7 +2,8 @@ import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
-import { checkContactFields, getBoard, parseBoardFilter, updateLead } from "../crm.js";
+import { checkContactFields, checkSourceFields, getBoard, parseBoardFilter, updateLead } from "../crm.js";
+import { tagsFor } from "../leadSource.js";
 
 function validatePlaceholder(body: string): void {
   const matches = body.match(/\{\{([^}]+)\}\}/g);
@@ -34,6 +35,8 @@ interface LeadRow {
   stage_changed_at?: number | null;
   do_not_message_reason?: string | null;
   wa_contact_name?: string | null;
+  source?: string | null;
+  campaign?: string | null;
 }
 
 interface PhoneRow {
@@ -46,7 +49,7 @@ interface PhoneRow {
   created_at: number;
 }
 
-function formatLeadDetail(lead: LeadRow, phones: PhoneRow[], stageName?: string) {
+function formatLeadDetail(lead: LeadRow, phones: PhoneRow[], stageName?: string, tags: string[] = []) {
   return {
     id: lead.id,
     displayName: lead.display_name,
@@ -61,6 +64,9 @@ function formatLeadDetail(lead: LeadRow, phones: PhoneRow[], stageName?: string)
     doNotMessage: Boolean(lead.do_not_message),
     doNotMessageReason: lead.do_not_message_reason ?? null,
     waContactName: lead.wa_contact_name ?? null,
+    source: lead.source ?? null,
+    campaign: lead.campaign ?? null,
+    tags,
     archivedAt: lead.archived_at ? new Date(lead.archived_at).toISOString() : null,
     phones: phones.map((p) => ({
       id: p.id,
@@ -179,6 +185,9 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       phoneE164?: string;
       email?: string;
       company?: string;
+      source?: string | null;
+      campaign?: string | null;
+      tags?: string[];
     };
 
     if (!body.displayName || typeof body.displayName !== "string" || !body.displayName.trim()) {
@@ -232,6 +241,12 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
         error: { code: contactCheck.code, message: contactCheck.message, details: {} },
       });
     }
+    const sourceCheck = await checkSourceFields(db, { source: body.source, campaign: body.campaign, tags: body.tags });
+    if (!sourceCheck.ok) {
+      return reply.code(sourceCheck.status).send({
+        error: { code: sourceCheck.code, message: sourceCheck.message, details: {} },
+      });
+    }
 
     const leadId = generateUlid("led");
     const now = Date.now();
@@ -245,6 +260,9 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       `).run(leadId, displayName, notes, stageId, now, now, now);
       if (body.email !== undefined || body.company !== undefined) {
         await updateLead(db, leadId, { email: body.email ?? null, company: body.company ?? null });
+      }
+      if (body.source !== undefined || body.campaign !== undefined || body.tags !== undefined) {
+        await updateLead(db, leadId, { source: body.source, campaign: body.campaign, tags: body.tags });
       }
 
       if (normalizedPhone) {
@@ -260,7 +278,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ?").all(leadId) as PhoneRow[];
     const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(lead.stage_id) as { name: string };
 
-    return reply.code(201).send(formatLeadDetail(lead, phones, stage.name));
+    return reply.code(201).send(formatLeadDetail(lead, phones, stage.name, (await tagsFor(db, [lead.id])).get(lead.id) ?? []));
   });
 
   // GET /leads/:leadId
@@ -279,7 +297,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ? ORDER BY is_primary DESC, id ASC").all(leadId) as PhoneRow[];
     const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(lead.stage_id) as { name: string } | undefined;
 
-    return reply.code(200).send(formatLeadDetail(lead, phones, stage?.name));
+    return reply.code(200).send(formatLeadDetail(lead, phones, stage?.name, (await tagsFor(db, [lead.id])).get(lead.id) ?? []));
   });
 
   // PATCH /leads/:leadId
@@ -306,7 +324,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ? ORDER BY is_primary DESC, id ASC").all(leadId) as PhoneRow[];
     const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(updated.stage_id) as { name: string } | undefined;
 
-    return reply.code(200).send(formatLeadDetail(updated, phones, stage?.name));
+    return reply.code(200).send(formatLeadDetail(updated, phones, stage?.name, (await tagsFor(db, [updated.id])).get(updated.id) ?? []));
   });
 
   // POST /leads/:leadId/archive
@@ -341,7 +359,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ?").all(leadId) as PhoneRow[];
     const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(updated.stage_id) as { name: string } | undefined;
 
-    return reply.code(200).send(formatLeadDetail(updated, phones, stage?.name));
+    return reply.code(200).send(formatLeadDetail(updated, phones, stage?.name, (await tagsFor(db, [updated.id])).get(updated.id) ?? []));
   });
 
   // === PHONES ===

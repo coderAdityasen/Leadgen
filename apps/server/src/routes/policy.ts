@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { requireOperatorSession } from "../auth.js";
 import type { DeskPolicy } from "../policy.js";
 import { splitKeywords, normalizeKeywordList } from "../optOut.js";
+import { canonicalSource } from "../leadSource.js";
 
 function isValidHHMM(time: string): boolean {
   return /^([01]\d|2[0-3]):([0-5]\d)$/.test(time);
@@ -24,6 +25,7 @@ function formatPolicy(row: DeskPolicy) {
     optOutKeywords: splitKeywords(row.opt_out_keywords ?? ""),
     optInKeywords: splitKeywords(row.opt_in_keywords ?? ""),
     stopSequenceOnReply: Boolean(row.stop_sequence_on_reply ?? 1),
+    defaultInboundSource: row.default_inbound_source ?? null,
     sendingKillSwitch,
     aiKillSwitch,
   };
@@ -53,7 +55,21 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       optOutKeywords?: string[];
       optInKeywords?: string[];
       stopSequenceOnReply?: boolean;
+      defaultInboundSource?: string | null;
     };
+
+    let defaultInboundSource: string | null | undefined;
+    if (body.defaultInboundSource !== undefined) {
+      if (body.defaultInboundSource === null || body.defaultInboundSource === "") defaultInboundSource = null;
+      else if (typeof body.defaultInboundSource !== "string") {
+        return reply.code(400).send({ error: { code: "validation", message: "defaultInboundSource must be a string or null.", details: {} } });
+      } else {
+        defaultInboundSource = await canonicalSource(app.db, body.defaultInboundSource);
+        if (!defaultInboundSource) {
+          return reply.code(400).send({ error: { code: "validation", message: "defaultInboundSource must be one of the lead sources.", details: {} } });
+        }
+      }
+    }
 
     let optOutKeywords: string | null = null;
     let optInKeywords: string | null = null;
@@ -174,6 +190,7 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
         opt_out_keywords = ?,
         opt_in_keywords = ?,
         stop_sequence_on_reply = ?,
+        default_inbound_source = ?,
         updated_at = ?
       WHERE id = 1
     `).run(
@@ -189,6 +206,7 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       optOutKeywords ?? current.opt_out_keywords ?? "",
       optInKeywords ?? current.opt_in_keywords ?? "",
       body.stopSequenceOnReply !== undefined ? (body.stopSequenceOnReply ? 1 : 0) : (current.stop_sequence_on_reply ?? 1),
+      defaultInboundSource !== undefined ? defaultInboundSource : current.default_inbound_source ?? null,
       now
     );
 

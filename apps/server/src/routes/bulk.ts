@@ -12,6 +12,7 @@ import { cancelActiveEnrollment, idsMatching, parseBoardFilter, updateLead } fro
 import { enrollLeadInSequence } from "./sequences.js";
 import { parseAndNormalizePhone } from "../phone.js";
 import { csvToImportRows, type ImportRow } from "../csv.js";
+import { canonicalSource, ensureSourceOption, normalizeTags, setLeadTags, splitTagText } from "../leadSource.js";
 
 export const BULK_MAX = 20_000;
 export const IMPORT_MAX_ROWS = 10_000;
@@ -171,7 +172,11 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
     let invalidCount = 0;
     let duplicateCount = 0;
     const seen = new Map<string, number>();
-    const toCreate: { row: number; e164: string; name: string | null; email: string | null; company: string | null; notes: string; stageId: string }[] = [];
+    const toCreate: {
+      row: number; e164: string; name: string | null; email: string | null; company: string | null; notes: string; stageId: string;
+      source: string | null; campaign: string | null; tags: string[];
+    }[] = [];
+    const newSources = new Set<string>();
 
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i]!;
@@ -197,6 +202,22 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
         if (invalid.length < LIST_LIMIT) invalid.push({ row: rowNo, reason: `invalid email "${email}"` });
         continue;
       }
+      const tagsRaw = typeof r.tags === "string" ? splitTagText(r.tags) : Array.isArray(r.tags) ? r.tags : [];
+      const tags = normalizeTags(tagsRaw);
+      if (!tags) {
+        invalidCount++;
+        if (invalid.length < LIST_LIMIT) invalid.push({ row: rowNo, reason: "too many or too long tags (max 20 × 40 chars)" });
+        continue;
+      }
+      const sourceRaw = str(r.source, 60);
+      let source: string | null = null;
+      if (sourceRaw) {
+        source = await canonicalSource(db, sourceRaw);
+        if (!source) {
+          source = sourceRaw.replace(/\s+/g, " ");
+          newSources.add(source);
+        }
+      }
       if (seen.has(e164)) {
         duplicateCount++;
         if (duplicates.length < LIST_LIMIT) duplicates.push({ row: rowNo, phone: e164, existingLeadId: null });
@@ -215,6 +236,9 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
         company: str(r.company, 200) || null,
         notes: str(r.notes, 10_000),
         stageId,
+        source,
+        campaign: str(r.campaign, 120) || null,
+        tags,
       });
     }
 
@@ -238,6 +262,10 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
     const dryRun = body.dryRun === true;
     let created = 0;
     if (!dryRun) {
+      // Sources the file uses that the desk does not have yet are added to the list.
+      const canonical = new Map<string, string>();
+      for (const s of newSources) canonical.set(s.toLowerCase(), await ensureSourceOption(db, s));
+      for (const c of fresh) if (c.source) c.source = canonical.get(c.source.toLowerCase()) ?? c.source;
       const now = Date.now();
       for (let i = 0; i < fresh.length; i += CHUNK) {
         const chunk = fresh.slice(i, i + CHUNK);
@@ -248,9 +276,11 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
             const leadId = generateUlid("led");
             await db.prepare(`
               INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message,
-                                archived_at, created_at, updated_at, stage_changed_at, email, company, name_is_placeholder)
-              VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
-            `).run(leadId, c.name ?? c.e164, c.notes, c.stageId, at, at, at, c.email, c.company, c.name ? 0 : 1);
+                                archived_at, created_at, updated_at, stage_changed_at, email, company, name_is_placeholder,
+                                source, campaign)
+              VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+            `).run(leadId, c.name ?? c.e164, c.notes, c.stageId, at, at, at, c.email, c.company, c.name ? 0 : 1, c.source, c.campaign);
+            if (c.tags.length) await setLeadTags(db, leadId, c.tags);
             await db.prepare(`
               INSERT INTO phone_identity (id, lead_id, e164, wa_jid, wa_lid, is_primary, created_at)
               VALUES (?, ?, ?, NULL, NULL, 1, ?)
@@ -271,6 +301,7 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       duplicates,
       invalid,
       unknownColumns,
+      newSources: [...newSources],
     });
   });
 };

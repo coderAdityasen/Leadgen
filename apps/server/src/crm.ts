@@ -5,6 +5,7 @@
 import type { Db } from "./db.js";
 import { generateUlid } from "@leaddesk/shared";
 import { parseAndNormalizePhone } from "./phone.js";
+import { addLeadTags, canonicalSource, normalizeTags, removeLeadTags, setLeadTags, tagsFor } from "./leadSource.js";
 
 export type Result<T> =
   | { ok: true; value: T }
@@ -38,6 +39,10 @@ export interface LeadCard {
   waContactName: string | null;
   /** True when WhatsApp hides this contact's phone number (@lid only). */
   hiddenNumber: boolean;
+  /** Where the lead came from (an option of the desk's Source list), campaign and tags. */
+  source: string | null;
+  campaign: string | null;
+  tags: string[];
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;
@@ -156,6 +161,8 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     }
   }
 
+  const tagMap = await tagsFor(db, idList);
+
   return rows.map((r) => ({
     id: r.id,
     displayName: r.display_name,
@@ -171,6 +178,9 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     doNotMessageReason: r.do_not_message_reason ?? null,
     waContactName: r.wa_contact_name ?? null,
     hiddenNumber: !r.primary_e164,
+    source: r.source ?? null,
+    campaign: r.campaign ?? null,
+    tags: tagMap.get(r.id) ?? [],
     archivedAt: iso(r.archived_at),
     primaryPhone: r.primary_e164 ?? null,
     waJid: r.primary_wa_jid ?? null,
@@ -210,6 +220,10 @@ export interface BoardFilter {
   auto?: Tri;
   inSequence?: Tri;
   doNotMessage?: Tri;
+  /** Exact source; "__none__" = leads without a source. */
+  source?: string;
+  campaign?: string;
+  tag?: string;
 }
 
 export interface BoardQuery extends BoardFilter {
@@ -233,6 +247,9 @@ export function parseBoardFilter(raw: Record<string, unknown> | null | undefined
     auto: tri("auto"),
     inSequence: tri("inSequence"),
     doNotMessage: tri("doNotMessage"),
+    source: typeof r["source"] === "string" && r["source"] ? r["source"] : undefined,
+    campaign: typeof r["campaign"] === "string" && r["campaign"] ? r["campaign"] : undefined,
+    tag: typeof r["tag"] === "string" && r["tag"] ? r["tag"].trim().toLowerCase() : undefined,
   };
 }
 
@@ -258,6 +275,19 @@ export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = 
   if (f.ai) where.push(`l.ai_enabled = ${f.ai === "yes" ? 1 : 0}`);
   if (f.auto) where.push(`l.automation_paused = ${f.auto === "yes" ? 0 : 1}`);
   if (f.doNotMessage) where.push(`l.do_not_message = ${f.doNotMessage === "yes" ? 1 : 0}`);
+  if (f.source === "__none__") where.push("l.source IS NULL");
+  else if (f.source) {
+    where.push("l.source = ? COLLATE NOCASE");
+    params.push(f.source);
+  }
+  if (f.campaign) {
+    where.push("l.campaign = ? COLLATE NOCASE");
+    params.push(f.campaign);
+  }
+  if (f.tag) {
+    where.push("EXISTS (SELECT 1 FROM lead_tag t WHERE t.lead_id = l.id AND t.tag = ?)");
+    params.push(f.tag);
+  }
   if (f.inSequence) {
     where.push(
       `${f.inSequence === "yes" ? "" : "NOT "}EXISTS (SELECT 1 FROM sequence_enrollment e WHERE e.lead_id = l.id AND e.status = 'active')`
@@ -364,6 +394,41 @@ const optionalText = (value: unknown, field: string, max: number): Result<string
   return { ok: true, value: trimmed || null };
 };
 
+export interface SourceFields {
+  source?: string | null;
+  campaign?: string | null;
+  tags?: string[];
+  addTags?: string[];
+  removeTags?: string[];
+}
+
+/** Validate source (must be a Source option; null clears), campaign, tags / addTags / removeTags. */
+export async function checkSourceFields(db: Db, b: Record<string, unknown>): Promise<Result<SourceFields>> {
+  const out: SourceFields = {};
+  if (b["source"] !== undefined) {
+    if (b["source"] === null || b["source"] === "") out.source = null;
+    else if (typeof b["source"] !== "string") return fail(400, "validation", "source must be a string or null.");
+    else {
+      const name = await canonicalSource(db, b["source"]);
+      if (!name) return fail(400, "validation", `Unknown source "${b["source"]}". Add it under Settings → Lead sources first.`);
+      out.source = name;
+    }
+  }
+  if (b["campaign"] !== undefined) {
+    if (b["campaign"] === null || b["campaign"] === "") out.campaign = null;
+    else if (typeof b["campaign"] !== "string" || b["campaign"].trim().length > 120) {
+      return fail(400, "validation", "campaign must be a string of at most 120 characters.");
+    } else out.campaign = b["campaign"].replace(/\s+/g, " ").trim();
+  }
+  for (const key of ["tags", "addTags", "removeTags"] as const) {
+    if (b[key] === undefined) continue;
+    const tags = normalizeTags(b[key]);
+    if (!tags) return fail(400, "validation", `${key} must be an array of at most 20 tags, each up to 40 characters.`);
+    out[key] = tags;
+  }
+  return { ok: true, value: out };
+}
+
 /** Validate optional email/company inputs (shared with POST /leads). */
 export function checkContactFields(email: unknown, company: unknown): Result<null> {
   if (email !== undefined) {
@@ -418,6 +483,9 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
       return fail(400, "validation", "Invalid stageId.");
     }
   }
+  const sourceFields = await checkSourceFields(db, b);
+  if (!sourceFields.ok) return sourceFields;
+  const sf = sourceFields.value;
 
   const now = Date.now();
   const flag = (key: string, current: number) => (b[key] !== undefined ? (b[key] ? 1 : 0) : current);
@@ -429,7 +497,8 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
       UPDATE lead
       SET display_name = ?, notes = ?, stage_id = ?, ai_enabled = ?, require_approval = ?,
           automation_paused = ?, do_not_message = ?, email = ?, company = ?, stage_changed_at = ?, updated_at = ?,
-          name_is_placeholder = ?, do_not_message_reason = ?, do_not_message_at = ?
+          name_is_placeholder = ?, do_not_message_reason = ?, do_not_message_at = ?,
+          source = ?, campaign = ?
       WHERE id = ?
     `).run(
       typeof b["displayName"] === "string" ? b["displayName"].trim() : lead.display_name,
@@ -454,8 +523,13 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
         : b["doNotMessage"] === true && !lead.do_not_message
           ? now
           : lead.do_not_message_at ?? null,
+      sf.source !== undefined ? sf.source : lead.source ?? null,
+      sf.campaign !== undefined ? sf.campaign : lead.campaign ?? null,
       leadId
     );
+    if (sf.tags) await setLeadTags(db, leadId, sf.tags);
+    if (sf.addTags) await addLeadTags(db, leadId, sf.addTags);
+    if (sf.removeTags) await removeLeadTags(db, leadId, sf.removeTags);
 
     // doNotMessage = true cancels queued and needs_approval outbound rows and active sequence enrollments
     if (b["doNotMessage"] === true) {
@@ -472,6 +546,12 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
   });
 
   return { ok: true, value: null };
+}
+
+/** The desk's source for leads created from WhatsApp (null when unset or no longer an option). */
+export async function defaultInboundSource(db: Db): Promise<string | null> {
+  const row = await db.prepare("SELECT default_inbound_source AS s FROM desk_policy WHERE id = 1").get() as { s: string | null } | undefined;
+  return row?.s ? await canonicalSource(db, row.s) : null;
 }
 
 /** Display name for a lead that nobody named: the phone, or a hidden-number label. */
@@ -516,6 +596,9 @@ export async function createLeadFromContact(
     notes?: unknown;
     email?: unknown;
     company?: unknown;
+    source?: unknown;
+    campaign?: unknown;
+    tags?: unknown;
   }
 ): Promise<Result<string>> {
   const { lid, jid, digits } = normalizeContact(input);
@@ -557,14 +640,25 @@ export async function createLeadFromContact(
     input.company === undefined ? { ok: true as const, value: null } : optionalText(input.company, "company", 200);
   if (!company.ok) return company;
 
+  const src = await checkSourceFields(db, {
+    source: input.source,
+    campaign: input.campaign,
+    tags: input.tags,
+  } as Record<string, unknown>);
+  if (!src.ok) return src;
+  const source = src.value.source !== undefined ? src.value.source : await defaultInboundSource(db);
+
   const leadId = generateUlid("led");
   const now = Date.now();
   await db.transaction(async () => {
     await db.prepare(`
       INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused,
-        do_not_message, archived_at, created_at, updated_at, email, company, stage_changed_at, name_is_placeholder)
-      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
-    `).run(leadId, displayName, notes, stageId, now, now, email.value, company.value, now, namedByOperator ? 0 : 1);
+        do_not_message, archived_at, created_at, updated_at, email, company, stage_changed_at, name_is_placeholder,
+        source, campaign)
+      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(leadId, displayName, notes, stageId, now, now, email.value, company.value, now, namedByOperator ? 0 : 1,
+      source, src.value.campaign ?? null);
+    if (src.value.tags?.length) await setLeadTags(db, leadId, src.value.tags);
     await db.prepare(`
       INSERT INTO phone_identity (id, lead_id, e164, wa_jid, wa_lid, is_primary, created_at)
       VALUES (?, ?, ?, ?, ?, 1, ?)

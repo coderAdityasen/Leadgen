@@ -3,7 +3,7 @@ import { generateUlid, type InboundWire } from "@leaddesk/shared";
 import { requireExtensionDevice } from "../auth.js";
 import { quietHoursCover, type DeskPolicy } from "../policy.js";
 import { applyInboundRules, type InboundRuleOutcome } from "../optOut.js";
-import { placeholderName } from "../crm.js";
+import { defaultInboundSource, placeholderName } from "../crm.js";
 import {
   type AiSettingsRow,
   decryptApiKey,
@@ -244,11 +244,12 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       const stageId = defaultStage?.id || "stg_default";
       const displayName = contactName ?? placeholderName(contactPhoneUser, contactLid, contactJid);
 
+      const source = await defaultInboundSource(db);
       await db.prepare(`
         INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message,
-                          wa_contact_name, name_is_placeholder, created_at, updated_at, stage_changed_at)
-        VALUES (?, ?, '', ?, 0, 0, 0, 0, ?, ?, ?, ?, ?)
-      `).run(newLeadId, displayName, stageId, contactName, contactName ? 0 : 1, now, now, now);
+                          wa_contact_name, name_is_placeholder, created_at, updated_at, stage_changed_at, source)
+        VALUES (?, ?, '', ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+      `).run(newLeadId, displayName, stageId, contactName, contactName ? 0 : 1, now, now, now, source);
 
       const phoneId = generateUlid("phn");
       const e164 = contactPhoneUser ? `+${contactPhoneUser}` : null;
