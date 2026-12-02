@@ -32,6 +32,8 @@ interface LeadRow {
   email?: string | null;
   company?: string | null;
   stage_changed_at?: number | null;
+  do_not_message_reason?: string | null;
+  wa_contact_name?: string | null;
 }
 
 interface PhoneRow {
@@ -57,6 +59,8 @@ function formatLeadDetail(lead: LeadRow, phones: PhoneRow[], stageName?: string)
     requireApproval: Boolean(lead.require_approval),
     automationPaused: Boolean(lead.automation_paused),
     doNotMessage: Boolean(lead.do_not_message),
+    doNotMessageReason: lead.do_not_message_reason ?? null,
+    waContactName: lead.wa_contact_name ?? null,
     archivedAt: lead.archived_at ? new Date(lead.archived_at).toISOString() : null,
     phones: phones.map((p) => ({
       id: p.id,

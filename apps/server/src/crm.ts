@@ -32,6 +32,12 @@ export interface LeadCard {
   requireApproval: boolean;
   automationPaused: boolean;
   doNotMessage: boolean;
+  /** Why messaging is off: 'opt_out_keyword' (the customer sent STOP) or 'operator'. */
+  doNotMessageReason: string | null;
+  /** The contact's WhatsApp name, as last seen. */
+  waContactName: string | null;
+  /** True when WhatsApp hides this contact's phone number (@lid only). */
+  hiddenNumber: boolean;
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;
@@ -147,6 +153,9 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     requireApproval: Boolean(r.require_approval),
     automationPaused: Boolean(r.automation_paused),
     doNotMessage: Boolean(r.do_not_message),
+    doNotMessageReason: r.do_not_message_reason ?? null,
+    waContactName: r.wa_contact_name ?? null,
+    hiddenNumber: !r.primary_e164,
     archivedAt: iso(r.archived_at),
     primaryPhone: r.primary_e164 ?? null,
     waJid: r.primary_wa_jid ?? null,
@@ -286,7 +295,8 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
     await db.prepare(`
       UPDATE lead
       SET display_name = ?, notes = ?, stage_id = ?, ai_enabled = ?, require_approval = ?,
-          automation_paused = ?, do_not_message = ?, email = ?, company = ?, stage_changed_at = ?, updated_at = ?
+          automation_paused = ?, do_not_message = ?, email = ?, company = ?, stage_changed_at = ?, updated_at = ?,
+          name_is_placeholder = ?, do_not_message_reason = ?, do_not_message_at = ?
       WHERE id = ?
     `).run(
       typeof b["displayName"] === "string" ? b["displayName"].trim() : lead.display_name,
@@ -300,6 +310,17 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
       company,
       stageChangedAt,
       now,
+      typeof b["displayName"] === "string" ? 0 : lead.name_is_placeholder ?? 0,
+      b["doNotMessage"] === false
+        ? null
+        : b["doNotMessage"] === true && !lead.do_not_message
+          ? "operator"
+          : lead.do_not_message_reason ?? null,
+      b["doNotMessage"] === false
+        ? null
+        : b["doNotMessage"] === true && !lead.do_not_message
+          ? now
+          : lead.do_not_message_at ?? null,
       leadId
     );
 
@@ -318,6 +339,13 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
   });
 
   return { ok: true, value: null };
+}
+
+/** Display name for a lead that nobody named: the phone, or a hidden-number label. */
+export function placeholderName(phoneUser: string | null, lid: string | null, jid: string | null): string {
+  if (phoneUser) return `+${phoneUser}`;
+  const id = (lid || jid || "").replace(/@.*$/, "");
+  return id ? `WhatsApp contact (hidden number …${id.slice(-4)})` : "WhatsApp contact";
 }
 
 export interface ContactRef {
@@ -375,10 +403,10 @@ export async function createLeadFromContact(
       e164 = null; // keep the WhatsApp ids; the number may be a non-dialable lid user part
     }
   }
-  const displayName =
-    typeof input.displayName === "string" && input.displayName.trim()
-      ? input.displayName.trim().slice(0, 200)
-      : e164 ?? jid ?? lid!;
+  const namedByOperator = typeof input.displayName === "string" && input.displayName.trim().length > 0;
+  const displayName = namedByOperator
+    ? (input.displayName as string).trim().slice(0, 200)
+    : e164 ?? placeholderName(null, lid, jid);
 
   let stageId = typeof input.stageId === "string" ? input.stageId : null;
   if (stageId && !await db.prepare("SELECT id FROM stage WHERE id = ?").get(stageId)) {
@@ -401,9 +429,9 @@ export async function createLeadFromContact(
   await db.transaction(async () => {
     await db.prepare(`
       INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused,
-        do_not_message, archived_at, created_at, updated_at, email, company, stage_changed_at)
-      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?)
-    `).run(leadId, displayName, notes, stageId, now, now, email.value, company.value, now);
+        do_not_message, archived_at, created_at, updated_at, email, company, stage_changed_at, name_is_placeholder)
+      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?)
+    `).run(leadId, displayName, notes, stageId, now, now, email.value, company.value, now, namedByOperator ? 0 : 1);
     await db.prepare(`
       INSERT INTO phone_identity (id, lead_id, e164, wa_jid, wa_lid, is_primary, created_at)
       VALUES (?, ?, ?, ?, ?, 1, ?)

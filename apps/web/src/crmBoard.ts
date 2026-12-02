@@ -23,6 +23,11 @@ export interface LeadCard {
   requireApproval: boolean;
   automationPaused: boolean;
   doNotMessage: boolean;
+  /** 'opt_out_keyword' when the customer sent STOP, 'operator' when the team set it. */
+  doNotMessageReason?: string | null;
+  waContactName?: string | null;
+  /** WhatsApp hides this contact's phone number (@lid only). */
+  hiddenNumber?: boolean;
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;

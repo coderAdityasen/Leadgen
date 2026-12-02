@@ -281,7 +281,7 @@ describe("Inbound capture and message log (PR 11)", () => {
     expect(count.c).toBe(1);
   });
 
-  it("6. Rejects non-direct chatKind and stale messages (>120s old)", async () => {
+  it("6. Rejects non-direct chatKind; late (>120s old) messages are stored but never AI-answered; >7d or future are rejected", async () => {
     const now = Date.now();
 
     // Group chat message -> stored: false, reason: "not_direct"
@@ -303,8 +303,8 @@ describe("Inbound capture and message log (PR 11)", () => {
     expect(groupRes.statusCode).toBe(200);
     expect(JSON.parse(groupRes.body)).toEqual({ stored: false, reason: "not_direct" });
 
-    // Stale message (150 seconds old) -> stored: false, reason: "stale"
-    const staleRes = await app.inject({
+    // Late message (150 seconds old, e.g. arrived while the laptop was asleep): stored, AI skipped as "stale"
+    const lateRes = await app.inject({
       method: "POST",
       url: "/api/v1/extension/inbound",
       headers: { authorization: `Bearer ${deviceToken}` },
@@ -319,8 +319,28 @@ describe("Inbound capture and message log (PR 11)", () => {
         toJid: "operator@c.us",
       },
     });
-    expect(staleRes.statusCode).toBe(200);
-    expect(JSON.parse(staleRes.body)).toEqual({ stored: false, reason: "stale" });
+    expect(lateRes.statusCode).toBe(200);
+    expect(JSON.parse(lateRes.body)).toMatchObject({ stored: true, aiState: "skipped", aiReason: "stale", leadId });
+
+    // Older than the 7-day backfill window, or from the future: rejected
+    for (const [id, ts] of [["too_old_1", now - 8 * 24 * 3600_000], ["future_1", now + 10 * 60_000]] as const) {
+      const res = await app.inject({
+        method: "POST",
+        url: "/api/v1/extension/inbound",
+        headers: { authorization: `Bearer ${deviceToken}` },
+        payload: {
+          waMessageId: id,
+          chatJid: "12125550123@c.us",
+          fromMe: false,
+          body: "x",
+          waTimestamp: new Date(ts).toISOString(),
+          chatKind: "direct",
+          fromJid: "12125550123@c.us",
+          toJid: "operator@c.us",
+        },
+      });
+      expect(JSON.parse(res.body)).toEqual({ stored: false, reason: "stale" });
+    }
   });
 
   it("7. GET /api/v1/messages lists messages with filtering by leadId", async () => {

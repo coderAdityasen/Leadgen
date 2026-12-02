@@ -2,6 +2,8 @@ import type { FastifyPluginAsync } from "fastify";
 import { generateUlid, type InboundWire } from "@leaddesk/shared";
 import { requireExtensionDevice } from "../auth.js";
 import { quietHoursCover, type DeskPolicy } from "../policy.js";
+import { applyInboundRules, type InboundRuleOutcome } from "../optOut.js";
+import { placeholderName } from "../crm.js";
 import {
   type AiSettingsRow,
   decryptApiKey,
@@ -13,6 +15,26 @@ const DIRECT_SUFFIXES = ["@c.us", "@s.whatsapp.net", "@lid"];
 const isDirectWid = (wid: string) => DIRECT_SUFFIXES.some((suffix) => wid.endsWith(suffix));
 const isStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const optStr = (v: unknown): string | null => (typeof v === "string" && v.length > 0 ? v : null);
+
+/** Messages older than this (vs server time) are still stored but never answered by the AI. */
+export const LIVE_WINDOW_MS = 120_000;
+/** Late messages (startup buffer, unread backfill) are accepted up to this age. */
+export function backfillMaxAgeMs(): number {
+  const raw = Number(process.env["LEAD_DESK_INBOUND_BACKFILL_MAX_AGE_SECONDS"]);
+  return Number.isFinite(raw) && raw >= 120 ? raw * 1000 : 7 * 24 * 3600_000;
+}
+
+/** A WhatsApp push name / contact name, cleaned. Phone-number-looking names are ignored. */
+export function cleanContactName(v: unknown): string | null {
+  if (typeof v !== "string") return null;
+  // eslint-disable-next-line no-control-regex
+  const t = v.replace(/[\u0000-\u001f\u007f]/g, "").replace(/\s+/g, " ").trim().slice(0, 100);
+  if (!t) return null;
+  if (/^[+\d\s().-]+$/.test(t)) return null; // just a number: not a name
+  if (t.includes("@")) return null; // a jid/lid, not a name
+  return t;
+}
+
 
 // Rate limit: 120 per minute per device
 const deviceRateLimits = new Map<string, number[]>();
@@ -83,13 +105,16 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    // Stale check: older than 120s relative to server time (or implausibly far in the future)
-    if (now - waTimestampMs > 120_000 || waTimestampMs - now > 120_000) {
+    // Future-dated messages are rejected. Old ones are kept (a STOP sent while the laptop was
+    // closed must still opt the lead out) up to the backfill window, but are never AI-answered.
+    if (waTimestampMs - now > LIVE_WINDOW_MS || now - waTimestampMs > backfillMaxAgeMs()) {
       return reply.code(200).send({
         stored: false,
         reason: "stale",
       });
     }
+    const isLate = now - waTimestampMs > LIVE_WINDOW_MS;
+    const contactName = cleanContactName((body as { contactName?: unknown }).contactName);
 
     const textBody = (body.body ?? "").trim();
     if (!textBody) {
@@ -173,6 +198,14 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       }
 
       if (matchedPhone) {
+        // Hidden-number (@lid) contacts: learn the phone number once WhatsApp reveals it.
+        if (contactPhoneUser && !matchedPhone.e164) {
+          const e164 = `+${contactPhoneUser}`;
+          await db.prepare(`
+            UPDATE phone_identity SET e164 = ?
+            WHERE id = ? AND NOT EXISTS (SELECT 1 FROM phone_identity WHERE e164 = ? OR e164 = ?)
+          `).run(e164, matchedPhone.id, e164, contactPhoneUser);
+        }
         // Fill a missing identity only when no other phone row already owns it; the unique
         // indexes would otherwise throw and every later message from this contact would 500.
         if (contactLid && !matchedPhone.wa_lid) {
@@ -187,6 +220,16 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
             WHERE id = ? AND NOT EXISTS (SELECT 1 FROM phone_identity WHERE wa_jid = ?)
           `).run(contactJid, matchedPhone.id, contactJid);
         }
+        if (contactName) {
+          // Remember the WhatsApp name; replace the display name only while it is a placeholder.
+          await db.prepare(`
+            UPDATE lead SET
+              wa_contact_name = ?,
+              display_name = CASE WHEN name_is_placeholder = 1 THEN ? ELSE display_name END,
+              name_is_placeholder = 0
+            WHERE id = ? AND (wa_contact_name IS NULL OR wa_contact_name != ? OR name_is_placeholder = 1)
+          `).run(contactName, contactName, matchedPhone.lead_id, contactName);
+        }
         return {
           leadId: matchedPhone.lead_id as string,
           leadRow: await db.prepare("SELECT * FROM lead WHERE id = ?").get(matchedPhone.lead_id) as any,
@@ -199,14 +242,13 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
         .prepare("SELECT id FROM stage ORDER BY position ASC LIMIT 1")
         .get() as { id: string } | undefined;
       const stageId = defaultStage?.id || "stg_default";
-      const displayName = contactPhoneUser
-        ? `+${contactPhoneUser}`
-        : contactLid || contactJid || body.chatJid!;
+      const displayName = contactName ?? placeholderName(contactPhoneUser, contactLid, contactJid);
 
       await db.prepare(`
-        INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message, created_at, updated_at)
-        VALUES (?, ?, '', ?, 0, 0, 0, 0, ?, ?)
-      `).run(newLeadId, displayName, stageId, now, now);
+        INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message,
+                          wa_contact_name, name_is_placeholder, created_at, updated_at, stage_changed_at)
+        VALUES (?, ?, '', ?, 0, 0, 0, 0, ?, ?, ?, ?, ?)
+      `).run(newLeadId, displayName, stageId, contactName, contactName ? 0 : 1, now, now, now);
 
       const phoneId = generateUlid("phn");
       const e164 = contactPhoneUser ? `+${contactPhoneUser}` : null;
@@ -222,7 +264,25 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     });
 
     const leadId = resolved.leadId;
-    const leadRow = resolved.leadRow;
+    let leadRow = resolved.leadRow;
+
+    // STOP / opt-in keywords and "a reply stops the drip" (customer messages only).
+    let ruleOutcome: InboundRuleOutcome = null;
+    if (!fromMe) {
+      const rulePolicy = await db.prepare(
+        "SELECT opt_out_keywords, opt_in_keywords, stop_sequence_on_reply FROM desk_policy WHERE id = 1"
+      ).get() as { opt_out_keywords: string; opt_in_keywords: string; stop_sequence_on_reply: number } | undefined;
+      ruleOutcome = await applyInboundRules(db, {
+        leadId,
+        text: textBody,
+        waTimestampMs,
+        nowMs: now,
+        policy: rulePolicy ?? {},
+      });
+      if (ruleOutcome) {
+        leadRow = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as any;
+      }
+    }
 
     const msgId = generateUlid("msg");
 
@@ -235,7 +295,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
         ) VALUES (?, ?, 'outbound', ?, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?)
       `).run(msgId, leadId, body.waMessageId, textBody, body.fromJid, body.toJid, waTimestampMs, now);
 
-      await db.prepare("UPDATE lead SET last_outbound_at = ?, updated_at = ? WHERE id = ?").run(
+      await db.prepare("UPDATE lead SET last_outbound_at = MAX(COALESCE(last_outbound_at, 0), ?), updated_at = ? WHERE id = ?").run(
         waTimestampMs,
         now,
         leadId
@@ -265,7 +325,11 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
 
     let skipReason: string | null = null;
 
-    if (globalMode === "off") {
+    if (ruleOutcome === "opted_out") {
+      skipReason = "opted_out";
+    } else if (isLate) {
+      skipReason = "stale";
+    } else if (globalMode === "off") {
       skipReason = "global_off";
     } else if (leadRow.archived_at) {
       skipReason = "archived";
@@ -325,7 +389,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
         ) VALUES (?, ?, 'inbound', ?, ?, ?, ?, 0, ?, NULL, 'skipped', ?, ?)
       `).run(msgId, leadId, body.waMessageId, textBody, body.fromJid, body.toJid, waTimestampMs, skipReason, now);
 
-      await db.prepare("UPDATE lead SET last_inbound_at = ?, updated_at = ? WHERE id = ?").run(
+      await db.prepare("UPDATE lead SET last_inbound_at = MAX(COALESCE(last_inbound_at, 0), ?), updated_at = ? WHERE id = ?").run(
         waTimestampMs,
         now,
         leadId
@@ -366,7 +430,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
         ON CONFLICT(hour_utc) DO UPDATE SET count = count + 1
       `).run(hourUtc);
 
-      await db.prepare("UPDATE lead SET last_inbound_at = ?, updated_at = ? WHERE id = ?").run(
+      await db.prepare("UPDATE lead SET last_inbound_at = MAX(COALESCE(last_inbound_at, 0), ?), updated_at = ? WHERE id = ?").run(
         waTimestampMs,
         now,
         leadId

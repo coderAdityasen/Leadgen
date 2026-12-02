@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { requireOperatorSession } from "../auth.js";
 import type { DeskPolicy } from "../policy.js";
+import { splitKeywords, normalizeKeywordList } from "../optOut.js";
 
 function isValidHHMM(time: string): boolean {
   return /^([01]\d|2[0-3]):([0-5]\d)$/.test(time);
@@ -20,6 +21,9 @@ function formatPolicy(row: DeskPolicy) {
     minSameLeadGapSeconds: row.min_same_lead_gap_seconds,
     aiHourlyCap: row.ai_hourly_cap,
     maxCatchupAgeSeconds: row.max_catchup_age_seconds,
+    optOutKeywords: splitKeywords(row.opt_out_keywords ?? ""),
+    optInKeywords: splitKeywords(row.opt_in_keywords ?? ""),
+    stopSequenceOnReply: Boolean(row.stop_sequence_on_reply ?? 1),
     sendingKillSwitch,
     aiKillSwitch,
   };
@@ -46,7 +50,33 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       minSameLeadGapSeconds?: number;
       aiHourlyCap?: number;
       maxCatchupAgeSeconds?: number;
+      optOutKeywords?: string[];
+      optInKeywords?: string[];
+      stopSequenceOnReply?: boolean;
     };
+
+    let optOutKeywords: string | null = null;
+    let optInKeywords: string | null = null;
+    for (const [field, value] of [["optOutKeywords", body.optOutKeywords], ["optInKeywords", body.optInKeywords]] as const) {
+      if (value === undefined) continue;
+      const normalized = Array.isArray(value) ? normalizeKeywordList(value) : null;
+      if (normalized === null || (field === "optOutKeywords" && normalized.length === 0)) {
+        return reply.code(400).send({
+          error: {
+            code: "validation",
+            message: `${field} must be an array of 1-30 keywords, each 1-40 characters${field === "optOutKeywords" ? " (at least one)" : ""}.`,
+            details: {},
+          },
+        });
+      }
+      if (field === "optOutKeywords") optOutKeywords = normalized.join(",");
+      else optInKeywords = normalized.join(",");
+    }
+    if (body.stopSequenceOnReply !== undefined && typeof body.stopSequenceOnReply !== "boolean") {
+      return reply.code(400).send({
+        error: { code: "validation", message: "stopSequenceOnReply must be a boolean.", details: {} },
+      });
+    }
 
     if (body.quietStart !== undefined && !isValidHHMM(body.quietStart)) {
       return reply.code(400).send({
@@ -141,6 +171,9 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
         min_same_lead_gap_seconds = ?,
         ai_hourly_cap = ?,
         max_catchup_age_seconds = ?,
+        opt_out_keywords = ?,
+        opt_in_keywords = ?,
+        stop_sequence_on_reply = ?,
         updated_at = ?
       WHERE id = 1
     `).run(
@@ -153,6 +186,9 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       sameLeadGap,
       body.aiHourlyCap ?? current.ai_hourly_cap,
       body.maxCatchupAgeSeconds ?? current.max_catchup_age_seconds,
+      optOutKeywords ?? current.opt_out_keywords ?? "",
+      optInKeywords ?? current.opt_in_keywords ?? "",
+      body.stopSequenceOnReply !== undefined ? (body.stopSequenceOnReply ? 1 : 0) : (current.stop_sequence_on_reply ?? 1),
       now
     );
 
