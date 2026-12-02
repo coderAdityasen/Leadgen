@@ -64,6 +64,17 @@ export async function stopEnrollmentForDeadRow(
   `).run(nowMs, reason, row.enrollment_id);
 }
 
+/** Claim order by kind: a human's message always goes before automation. */
+export const KIND_PRIORITY: Record<OutboundQueueRow["kind"], number> = {
+  manual: 0,
+  scheduled: 1,
+  ai_reply: 2,
+  sequence: 3,
+};
+const KIND_PRIORITY_SQL = `CASE q.kind WHEN 'manual' THEN 0 WHEN 'scheduled' THEN 1 WHEN 'ai_reply' THEN 2 ELSE 3 END`;
+/** How many due rows one claim looks at. */
+export const CLAIM_CANDIDATE_LIMIT = 50;
+
 export function senderLeaseHeld(
   lease: { device_id: string | null; lease_until: number | null; grace_until: number | null } | undefined,
   deviceId: string,
@@ -105,27 +116,59 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
     const operator = await db.prepare("SELECT timezone FROM operator LIMIT 1").get() as { timezone: string } | undefined;
     const timezone = operator?.timezone || "UTC";
 
-    // Candidates: up to 20 due queued rows
-    const candidates = await db
-      .prepare(`
-        SELECT * FROM outbound_queue
-        WHERE status = 'queued' AND due_at <= ?
-        ORDER BY due_at ASC, id ASC
-        LIMIT 20
-      `)
-      .all(nowMs) as OutboundQueueRow[];
-
-    // Nothing due: skip the counter and gap lookups (this path runs on every ~5s poll).
-    if (candidates.length === 0) {
-      return { item: null, reason: "empty", retryAfterMs: 5_000 };
-    }
-
     // Counters for today
     const d = new Date(nowMs);
     const dayLocal = new Intl.DateTimeFormat("en-CA", { timeZone: timezone }).format(d); // YYYY-MM-DD
     const counter = (await db.prepare("SELECT * FROM daily_counter WHERE day_local = ?").get(dayLocal) as
       | { automated_count: number; manual_count: number }
       | undefined) ?? { automated_count: 0, manual_count: 0 };
+
+    // Kinds whose daily cap is already used up are left out of the candidate query. Before,
+    // the 20 oldest due rows were all capped drip rows and a manual send behind them waited
+    // until midnight (bug: "manual send stuck behind capped drip").
+    const automatedCapped = counter.automated_count >= policy.daily_automated_cap;
+    const manualCapped = counter.manual_count >= policy.daily_manual_cap;
+    const allowedKinds = [
+      ...(manualCapped ? [] : ["manual", "scheduled"]),
+      ...(automatedCapped ? [] : ["ai_reply", "sequence"]),
+    ];
+
+    // Candidates: due queued rows, human messages first (manual > scheduled > AI reply > drip),
+    // then oldest due. Automated rows of paused leads can never go, so they never take a slot.
+    const candidates = allowedKinds.length === 0
+      ? []
+      : await db
+          .prepare(`
+            SELECT q.* FROM outbound_queue q
+            LEFT JOIN lead l ON l.id = q.lead_id
+            WHERE q.status = 'queued' AND q.due_at <= ?
+              AND q.kind IN (${allowedKinds.map(() => "?").join(", ")})
+              AND NOT (q.kind IN ('sequence', 'ai_reply') AND COALESCE(l.automation_paused, 0) = 1
+                       AND COALESCE(l.do_not_message, 0) = 0 AND l.archived_at IS NULL)
+            ORDER BY ${KIND_PRIORITY_SQL} ASC, q.due_at ASC, q.id ASC
+            LIMIT ${CLAIM_CANDIDATE_LIMIT}
+          `)
+          .all(nowMs, ...allowedKinds) as OutboundQueueRow[];
+
+    if (candidates.length === 0) {
+      if (automatedCapped || manualCapped) {
+        // Something due but held back only by a cap? Report "cap" so the status page says why.
+        const cappedKinds = ["manual", "scheduled", "ai_reply", "sequence"].filter((k) => !allowedKinds.includes(k));
+        const held = await db
+          .prepare(
+            `SELECT 1 AS x FROM outbound_queue WHERE status = 'queued' AND due_at <= ? AND kind IN (${cappedKinds.map(() => "?").join(", ")}) LIMIT 1`
+          )
+          .get(nowMs, ...cappedKinds);
+        if (held) {
+          return {
+            item: null,
+            reason: "cap" as const,
+            retryAfterMs: allowedKinds.length > 0 ? 5_000 : msUntilLocalMidnight(nowMs, timezone),
+          };
+        }
+      }
+      return { item: null, reason: "empty", retryAfterMs: 5_000 };
+    }
 
     // Query recent automated sends for gap checks
     const lastAutomatedRow = await db
