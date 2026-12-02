@@ -74,5 +74,7 @@ export function toInboundWire(observed: InboundObserved, ownJid: string): Inboun
     chatKind: observed.chatKind,
     fromJid: fromMe ? ownJid : (observed.senderJid ?? observed.chatJid),
     toJid: fromMe ? observed.chatJid : ownJid,
+    contactName: observed.contactName ?? null,
+    backfill: Boolean(observed.backfill),
   };
 }
