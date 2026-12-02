@@ -75,7 +75,7 @@ Status of every item lives in [CHANGELOG.md](./CHANGELOG.md).
 
 **Web**: Settings card "Opt-out & Replies"; board badges "Opted out (STOP)" and "Hidden number".
 
-## Phase 2: scale to 10k+ leads
+## Phase 2: scale to 10k+ leads (done)
 
 **API**
 * `GET /leads/board?stageId=&cursor=&limit=&ai=&auto=&inSequence=&doNotMessage=&q=`
@@ -104,7 +104,7 @@ params; "Select all N matching" switches bulk actions to the `filter` form; bulk
 **Tests**: 10k-lead seed per test file (SQL insert in one transaction), pagination never skips or
 repeats a lead, counts equal SQL truth, bulk is atomic per chunk, import dedupe and invalid rows.
 
-## Phase 3: team (agents, assignment, scoping)
+## Phase 3: team (agents, assignment, scoping) (planned, not started)
 
 **Control DB** `migrations-control/002_agents.sql`: rebuild `app_user` CHECK to
 `('superadmin', 'owner', 'agent')` (SQLite needs a table copy; done inside one migration with
@@ -123,7 +123,7 @@ repeats a lead, counts equal SQL truth, bulk is atomic per chunk, import dedupe 
 * `sent_by_user_id` stamped on manual / scheduled sends; shown as "sent by Imran".
 **Web**: Settings → Team; owner avatar on cards; "Assigned to" filter; "My leads" default for agents.
 
-## Phase 4: lead source, campaign, tags, source report
+## Phase 4: lead source, campaign, tags, source report (done)
 
 **Schema** `008_lead_source.sql`: `lead.source`, `lead.campaign`, index `(source, stage_id)`;
 `lead_tag(lead_id, tag)` PK both; `lead_source_option(id, name, position)` seeded with
