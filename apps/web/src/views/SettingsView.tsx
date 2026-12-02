@@ -14,6 +14,7 @@ interface PolicyData {
   optOutKeywords: string[];
   optInKeywords: string[];
   stopSequenceOnReply: boolean;
+  defaultInboundSource?: string | null;
   sendingKillSwitch: boolean;
   aiKillSwitch: boolean;
 }
@@ -43,6 +44,13 @@ export function SettingsView() {
       setLoading(false);
     }
   };
+
+  const [sourceNames, setSourceNames] = useState<string[]>([]);
+  useEffect(() => {
+    apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")
+      .then((r) => setSourceNames(r.items.map((i) => i.name)))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     loadPolicy();
@@ -295,6 +303,22 @@ export function SettingsView() {
                 A human should answer a reply; the drip will not keep sending over the conversation.
               </span>
             </span>
+          </label>
+          <label className="block text-sm">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">Source for leads LeadDesk creates from WhatsApp</span>
+            <select
+              className="crm-ctl"
+              value={policy.defaultInboundSource ?? ""}
+              onChange={(e) => setPolicy({ ...policy, defaultInboundSource: e.target.value || null })}
+            >
+              <option value="">Not set</option>
+              {sourceNames.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <span className="text-xs text-slate-500 dark:text-slate-400">Edit the list under Lead Sources.</span>
           </label>
         </div>
 

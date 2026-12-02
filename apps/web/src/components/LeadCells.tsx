@@ -63,6 +63,20 @@ export function PersonalCell({ lead, showToggles = true }: { lead: LeadCard; sho
             {lead.doNotMessageReason === "opt_out_keyword" ? "Opted out (STOP)" : "Do not message"}
           </span>
         )}
+        {lead.source && (
+          <span
+            title={lead.campaign ? `Campaign: ${lead.campaign}` : "Lead source"}
+            className="inline-flex items-center rounded-full bg-indigo-50 px-2 py-0.5 text-[10.5px] font-bold text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300"
+          >
+            {lead.source}
+            {lead.campaign ? ` · ${lead.campaign}` : ""}
+          </span>
+        )}
+        {(lead.tags ?? []).slice(0, 3).map((t) => (
+          <span key={t} className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[10.5px] font-semibold text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+            #{t}
+          </span>
+        ))}
         {lead.hiddenNumber && (
           <span
             title="WhatsApp hides this contact's phone number. It is filled in automatically once WhatsApp shares it."

@@ -30,6 +30,9 @@ export interface LeadCard {
   waContactName?: string | null;
   /** WhatsApp hides this contact's phone number (@lid only). */
   hiddenNumber?: boolean;
+  source?: string | null;
+  campaign?: string | null;
+  tags?: string[];
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;
@@ -75,9 +78,9 @@ export interface SequenceBrief {
 export type LeadPatch = Partial<
   Pick<
     LeadCard,
-    "displayName" | "notes" | "stageId" | "aiEnabled" | "requireApproval" | "automationPaused" | "doNotMessage" | "email" | "company"
+    "displayName" | "notes" | "stageId" | "aiEnabled" | "requireApproval" | "automationPaused" | "doNotMessage" | "email" | "company" | "source" | "campaign"
   >
->;
+> & { addTags?: string[]; removeTags?: string[]; tags?: string[] };
 
 /* ---------- Stage colours ---------- */
 

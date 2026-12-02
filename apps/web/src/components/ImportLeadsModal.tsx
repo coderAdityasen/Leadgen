@@ -13,6 +13,7 @@ interface ImportResult {
   duplicates: { row: number; phone: string; existingLeadId: string | null }[];
   invalid: { row: number; reason: string }[];
   unknownColumns: string[];
+  newSources?: string[];
 }
 
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -88,7 +89,7 @@ export function ImportLeadsModal({
           <button type="button" className="text-slate-400 hover:text-slate-700" aria-label="Close" onClick={onClose}>✕</button>
         </div>
         <p className="mt-0 text-sm text-slate-500 dark:text-slate-400">
-          Columns: <code>name, phone</code> (required), <code>email, company, notes, stage</code>. Up to 10,000 rows.
+          Columns: <code>name, phone</code> (required), <code>email, company, notes, stage, source, campaign, tags</code>. Up to 10,000 rows.
           Numbers without a country code use your desk's country. Phones already in LeadDesk are skipped.
         </p>
         {error && (
@@ -111,6 +112,7 @@ export function ImportLeadsModal({
                 <li>{preview.wouldCreate} new leads will be created</li>
                 <li>{preview.duplicateCount} duplicates skipped (same phone)</li>
                 <li>{preview.invalidCount} rows with problems skipped</li>
+                {(preview.newSources ?? []).length > 0 && <li>New sources will be added: {preview.newSources!.join(", ")}</li>}
                 {preview.unknownColumns.length > 0 && <li>Ignored columns: {preview.unknownColumns.join(", ")}</li>}
               </ul>
               {preview.invalid.length > 0 && (

@@ -92,6 +92,9 @@ interface LeadDetail {
   requireApproval: boolean;
   automationPaused: boolean;
   doNotMessage: boolean;
+  source?: string | null;
+  campaign?: string | null;
+  tags?: string[];
   archivedAt: string | null;
   phones: PhoneItem[];
   createdAt: string;
@@ -180,7 +183,14 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
     loadScheduled();
   }, [leadId]);
 
-  const patchLead = async (updates: Partial<LeadDetail>) => {
+  const [sourceNames, setSourceNames] = useState<string[]>([]);
+  useEffect(() => {
+    apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")
+      .then((r) => setSourceNames(r.items.map((i) => i.name)))
+      .catch(() => {});
+  }, []);
+
+  const patchLead = async (updates: Partial<LeadDetail> & { addTags?: string[]; removeTags?: string[] }) => {
     if (!lead) return;
     try {
       const updated = await apiRequest<LeadDetail>(`/api/v1/leads/${leadId}`, {
@@ -516,6 +526,67 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                   </span>
                 </div>
               </label>
+            </div>
+          </div>
+
+          {/* Source & tags (grok/bug-fixing Phase 4) */}
+          <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-3">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Source &amp; Tags</h2>
+            <label className="flex flex-col gap-1 text-sm font-semibold">
+              Source
+              <select
+                className="crm-ctl"
+                value={lead.source ?? ""}
+                onChange={(e) => void patchLead({ source: e.target.value || null })}
+              >
+                <option value="">Not set</option>
+                {sourceNames.map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+                {lead.source && !sourceNames.includes(lead.source) && <option value={lead.source}>{lead.source}</option>}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-sm font-semibold">
+              Campaign
+              <input
+                key={lead.campaign ?? ""}
+                type="text"
+                className="crm-ctl"
+                defaultValue={lead.campaign ?? ""}
+                placeholder="e.g. Implant Nov – Meta"
+                onBlur={(e) => {
+                  const v = e.target.value.trim();
+                  if (v !== (lead.campaign ?? "")) void patchLead({ campaign: v || null });
+                }}
+              />
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(lead.tags ?? []).map((t) => (
+                <button
+                  key={t}
+                  type="button"
+                  title="Remove tag"
+                  className="inline-flex items-center gap-1 rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-700 hover:bg-rose-50 hover:text-rose-700 dark:bg-slate-800 dark:text-slate-300"
+                  onClick={() => void patchLead({ removeTags: [t] })}
+                >
+                  #{t} ×
+                </button>
+              ))}
+              <input
+                type="text"
+                className="crm-ctl !w-36"
+                placeholder="Add tag + Enter"
+                aria-label="Add tag"
+                onKeyDown={(e) => {
+                  if (e.key !== "Enter") return;
+                  const el = e.target as HTMLInputElement;
+                  const tags = el.value.split(",").map((x) => x.trim()).filter(Boolean);
+                  el.value = "";
+                  if (tags.length) void patchLead({ addTags: tags });
+                }}
+              />
             </div>
           </div>
 

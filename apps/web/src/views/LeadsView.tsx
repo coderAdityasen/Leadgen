@@ -47,6 +47,8 @@ function filterParams(filters: BoardFilters, q: string): URLSearchParams {
     ["doNotMessage", filters.doNotMessage],
   ];
   for (const [k, v] of tri) if (v !== "any") params.set(k, v);
+  if (filters.source) params.set("source", filters.source);
+  if (filters.tag) params.set("tag", filters.tag);
   return params;
 }
 
@@ -58,6 +60,8 @@ function filterBody(filters: BoardFilters, q: string, stageId: string | null) {
   if (filters.auto !== "any") body["auto"] = filters.auto;
   if (filters.inSequence !== "any") body["inSequence"] = filters.inSequence;
   if (filters.doNotMessage !== "any") body["doNotMessage"] = filters.doNotMessage;
+  if (filters.source) body["source"] = filters.source;
+  if (filters.tag) body["tag"] = filters.tag;
   return body;
 }
 
@@ -121,6 +125,12 @@ export function LeadsView() {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filters, setFilters] = useState<BoardFilters>(DEFAULT_FILTERS);
+  const [sourceNames, setSourceNames] = useState<string[]>([]);
+  useEffect(() => {
+    apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")
+      .then((r) => setSourceNames(r.items.map((i) => i.name)))
+      .catch(() => {});
+  }, []);
   // Accordion: every stage group is always listed; exactly one (or none) is open at a time.
   const [openStageId, setOpenStageId] = useState<string | null>(null);
   const openInitialized = useRef(false);
@@ -310,7 +320,7 @@ export function LeadsView() {
       patch: async (lead: LeadCard, changes: LeadPatch) => {
         const rollback: Partial<LeadCard> = {};
         for (const k of Object.keys(changes) as (keyof LeadPatch)[]) {
-          (rollback as Record<string, unknown>)[k] = lead[k];
+          (rollback as Record<string, unknown>)[k] = (lead as unknown as Record<string, unknown>)[k];
         }
         if (changes.stageId) rollback.stageName = lead.stageName;
         updateItem(lead.id, (x) => ({
@@ -758,6 +768,38 @@ export function LeadsView() {
                 ))}
               </select>
             )}
+            {sourceNames.length > 0 && (
+              <select
+                className="crm-ctl !w-auto"
+                value=""
+                disabled={bulkBusy}
+                aria-label="Set source for the selected leads"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v) void bulkPatch(v === "__none__" ? "Source cleared" : `Source set to ${v}`, { source: v === "__none__" ? null : v });
+                }}
+              >
+                <option value="">Set source…</option>
+                {sourceNames.map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+                <option value="__none__">Clear source</option>
+              </select>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={bulkBusy}
+              onClick={() => {
+                const t = window.prompt("Tag to add (comma-separate several):", "");
+                const tags = (t ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+                if (tags.length) void bulkPatch(`Tagged ${tags.join(", ")}`, { addTags: tags });
+              }}
+            >
+              Add tag
+            </button>
             <select
               className="crm-ctl !w-auto"
               value=""
