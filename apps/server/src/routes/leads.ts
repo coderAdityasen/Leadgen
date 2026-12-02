@@ -2,7 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
-import { checkContactFields, getBoard, updateLead } from "../crm.js";
+import { checkContactFields, getBoard, parseBoardFilter, updateLead } from "../crm.js";
 
 function validatePlaceholder(body: string): void {
   const matches = body.match(/\{\{([^}]+)\}\}/g);
@@ -84,12 +84,11 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
   // GET /leads/board — stage counts + enriched lead cards for the CRM board
   app.get("/leads/board", async (request, reply) => {
     await requireOperatorSession(request, reply);
-    const query = (request.query ?? {}) as { q?: string; stageId?: string; includeArchived?: string; limit?: string };
+    const query = (request.query ?? {}) as Record<string, string | undefined>;
     const board = await getBoard(app.db, {
-      q: query.q,
-      stageId: query.stageId || undefined,
-      includeArchived: query.includeArchived === "true",
-      limit: query.limit ? parseInt(query.limit, 10) || undefined : undefined,
+      ...parseBoardFilter(query),
+      cursor: query["cursor"] || undefined,
+      limit: query["limit"] ? parseInt(query["limit"], 10) || undefined : undefined,
     });
     return reply.code(200).send(board);
   });

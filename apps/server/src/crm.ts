@@ -66,6 +66,16 @@ export interface LeadCard {
 
 const iso = (ms: number | null | undefined) => (ms ? new Date(ms).toISOString() : null);
 
+/** Run a query per chunk of ids (SQLite caps bound variables) and concatenate the rows. */
+async function inChunks(ids: string[], run: (chunk: string[], marks: string) => Promise<unknown[]>, size = 400): Promise<any[]> {
+  const out: any[] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    const chunk = ids.slice(i, i + size);
+    out.push(...(await run(chunk, chunk.map(() => "?").join(", "))));
+  }
+  return out;
+}
+
 export async function listStagesWithCounts(db: Db): Promise<StageWithCount[]> {
   return await db
     .prepare(`
@@ -93,18 +103,22 @@ export async function listSequencesBrief(db: Db) {
 async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
   if (rows.length === 0) return [];
   const ids = new Set(rows.map((r) => r.id as string));
+  const idList = [...ids];
 
+  // Only this page's leads (was: every active enrollment / pending row of the account).
   const enrollments = new Map<string, LeadCard["enrollment"]>();
-  const enrRows = await db
-    .prepare(`
-      SELECT e.id, e.lead_id, e.sequence_id, q.name AS sequence_name, st.position AS step_position,
-        (SELECT COUNT(*) FROM sequence_step x WHERE x.sequence_id = e.sequence_id) AS total_steps
-      FROM sequence_enrollment e
-      JOIN sequence q ON q.id = e.sequence_id
-      LEFT JOIN sequence_step st ON st.id = e.current_step_id
-      WHERE e.status = 'active'
-    `)
-    .all() as any[];
+  const enrRows = await inChunks(idList, (chunk, marks) =>
+    db
+      .prepare(`
+        SELECT e.id, e.lead_id, e.sequence_id, q.name AS sequence_name, st.position AS step_position,
+          (SELECT COUNT(*) FROM sequence_step x WHERE x.sequence_id = e.sequence_id) AS total_steps
+        FROM sequence_enrollment e
+        JOIN sequence q ON q.id = e.sequence_id
+        LEFT JOIN sequence_step st ON st.id = e.current_step_id
+        WHERE e.status = 'active' AND e.lead_id IN (${marks})
+      `)
+      .all(...chunk)
+  );
   for (const e of enrRows) {
     if (!ids.has(e.lead_id)) continue;
     enrollments.set(e.lead_id, {
@@ -118,13 +132,14 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
 
   const nextByLead = new Map<string, LeadCard["nextMessage"]>();
   const scheduledByLead = new Map<string, number>();
-  const pending = await db
-    .prepare(`
-      SELECT id, lead_id, kind, body, due_at, status FROM outbound_queue
-      WHERE status IN ('queued', 'needs_approval', 'claimed') AND lead_id IS NOT NULL
-      ORDER BY due_at ASC, id ASC
-    `)
-    .all() as any[];
+  const pending = (await inChunks(idList, (chunk, marks) =>
+    db
+      .prepare(`
+        SELECT id, lead_id, kind, body, due_at, status FROM outbound_queue
+        WHERE status IN ('queued', 'needs_approval', 'claimed') AND lead_id IN (${marks})
+      `)
+      .all(...chunk)
+  )).sort((a: any, b: any) => a.due_at - b.due_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   for (const o of pending) {
     if (!ids.has(o.lead_id)) continue;
     if (!nextByLead.has(o.lead_id)) {
@@ -184,41 +199,159 @@ export async function getLeadCard(db: Db, leadId: string): Promise<LeadCard | nu
   return row ? (await buildCards(db, [row]))[0]! : null;
 }
 
-export interface BoardQuery {
+export type Tri = "yes" | "no";
+
+/** Filters shared by the board, bulk actions ("select all matching") and counts. */
+export interface BoardFilter {
   q?: string;
   stageId?: string;
   includeArchived?: boolean;
-  limit?: number;
+  ai?: Tri;
+  auto?: Tri;
+  inSequence?: Tri;
+  doNotMessage?: Tri;
 }
 
-/** Everything the stage board needs in one call: stage counts plus enriched lead cards. */
-export async function getBoard(db: Db, query: BoardQuery) {
-  const conditions: string[] = [];
+export interface BoardQuery extends BoardFilter {
+  /** Page size. With stageId: that stage's page (default 100, max 500). Without: per stage (default 50, max 200). */
+  limit?: number;
+  /** Opaque cursor from a previous page (only with stageId). */
+  cursor?: string;
+}
+
+const triOf = (v: unknown): Tri | undefined => (v === "yes" || v === "true" ? "yes" : v === "no" || v === "false" ? "no" : undefined);
+
+/** Parse filter query params / JSON (strings "yes"/"no"/"true"/"false" or booleans). */
+export function parseBoardFilter(raw: Record<string, unknown> | null | undefined): BoardFilter {
+  const r = raw ?? {};
+  const tri = (k: string) => (typeof r[k] === "boolean" ? (r[k] ? "yes" : "no") : triOf(r[k]));
+  return {
+    q: typeof r["q"] === "string" ? r["q"] : undefined,
+    stageId: typeof r["stageId"] === "string" && r["stageId"] ? r["stageId"] : undefined,
+    includeArchived: r["includeArchived"] === true || r["includeArchived"] === "true",
+    ai: tri("ai"),
+    auto: tri("auto"),
+    inSequence: tri("inSequence"),
+    doNotMessage: tri("doNotMessage"),
+  };
+}
+
+/** WHERE parts for a filter (expects `lead l` joined with primary phone `p`). */
+export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = { withStage: true }) {
+  const where: string[] = [];
   const params: (string | number)[] = [];
-  if (!query.includeArchived) conditions.push("l.archived_at IS NULL");
-  if (query.stageId) {
-    conditions.push("l.stage_id = ?");
-    params.push(query.stageId);
+  if (!f.includeArchived) where.push("l.archived_at IS NULL");
+  if (opts.withStage && f.stageId) {
+    where.push("l.stage_id = ?");
+    params.push(f.stageId);
   }
-  const q = query.q?.trim();
+  const q = f.q?.trim();
   if (q) {
     const term = `%${q}%`;
     const digits = q.replace(/\D/g, "");
-    conditions.push(
+    where.push(
       `(l.display_name LIKE ? OR l.email LIKE ? OR l.company LIKE ? OR l.notes LIKE ?${digits ? " OR p.e164 LIKE ?" : ""})`
     );
     params.push(term, term, term, term);
     if (digits) params.push(`%${digits}%`);
   }
-  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const limit = Math.min(Math.max(query.limit ?? 500, 1), 1000);
+  if (f.ai) where.push(`l.ai_enabled = ${f.ai === "yes" ? 1 : 0}`);
+  if (f.auto) where.push(`l.automation_paused = ${f.auto === "yes" ? 0 : 1}`);
+  if (f.doNotMessage) where.push(`l.do_not_message = ${f.doNotMessage === "yes" ? 1 : 0}`);
+  if (f.inSequence) {
+    where.push(
+      `${f.inSequence === "yes" ? "" : "NOT "}EXISTS (SELECT 1 FROM sequence_enrollment e WHERE e.lead_id = l.id AND e.status = 'active')`
+    );
+  }
+  return { where, params };
+}
+
+const LEAD_FROM = `FROM lead l LEFT JOIN phone_identity p ON p.lead_id = l.id AND p.is_primary = 1`;
+
+function encodeCursor(row: { created_at: number; id: string }): string {
+  return Buffer.from(`${row.created_at}:${row.id}`).toString("base64url");
+}
+function decodeCursor(cursor: string | undefined): { createdAt: number; id: string } | null {
+  if (!cursor) return null;
+  try {
+    const [ts, id] = Buffer.from(cursor, "base64url").toString("utf8").split(":");
+    const createdAt = Number(ts);
+    if (!Number.isFinite(createdAt) || !id) return null;
+    return { createdAt, id };
+  } catch {
+    return null;
+  }
+}
+
+/** Ids of every lead matching a filter, newest first (bulk "select all matching"). */
+export async function idsMatching(db: Db, f: BoardFilter, max: number): Promise<string[]> {
+  const { where, params } = filterConditions(f);
   const rows = await db
-    .prepare(`${LEAD_SELECT} ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`)
+    .prepare(`SELECT l.id ${LEAD_FROM} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`)
+    .all(...params, max + 1) as { id: string }[];
+  return rows.map((r) => r.id);
+}
+
+/** Per-stage count of leads matching the filter (ignores the filter's stageId). */
+export async function matchingCounts(db: Db, f: BoardFilter): Promise<Map<string, number>> {
+  const { where, params } = filterConditions(f, { withStage: false });
+  const rows = await db
+    .prepare(`SELECT l.stage_id AS stage_id, COUNT(*) AS n ${LEAD_FROM} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} GROUP BY l.stage_id`)
+    .all(...params) as { stage_id: string; n: number }[];
+  return new Map(rows.map((r) => [r.stage_id, Number(r.n)]));
+}
+
+async function stagePage(db: Db, f: BoardFilter, stageId: string, limit: number, cursor: string | undefined) {
+  const { where, params } = filterConditions({ ...f, stageId });
+  const c = decodeCursor(cursor);
+  if (c) {
+    where.push("(l.created_at < ? OR (l.created_at = ? AND l.id < ?))");
+    params.push(c.createdAt, c.createdAt, c.id);
+  }
+  const rows = await db
+    .prepare(`${LEAD_SELECT} WHERE ${where.join(" AND ")} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`)
     .all(...params, limit + 1) as any[];
-  const truncated = rows.length > limit;
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  return { rows: page, nextCursor: hasMore ? encodeCursor(page[page.length - 1]) : null };
+}
+
+/**
+ * Everything the stage board needs: stage totals, per-stage matching counts (same filters as
+ * the cards, computed in SQL) and cards paged per stage, so no stage is starved by newer
+ * leads in other stages. Before, the board loaded the newest 500 leads of the whole account
+ * and filtered/counted them in the browser.
+ */
+export async function getBoard(db: Db, query: BoardQuery) {
+  const stages = await listStagesWithCounts(db);
+  const matching = await matchingCounts(db, query);
+  const nextCursors: Record<string, string | null> = {};
+  const rows: any[] = [];
+
+  if (query.stageId) {
+    const limit = Math.min(Math.max(query.limit ?? 100, 1), 500);
+    const page = await stagePage(db, query, query.stageId, limit, query.cursor);
+    rows.push(...page.rows);
+    nextCursors[query.stageId] = page.nextCursor;
+  } else {
+    const limit = Math.min(Math.max(query.limit ?? 50, 1), 200);
+    for (const s of stages) {
+      if (!matching.get(s.id)) {
+        nextCursors[s.id] = null;
+        continue;
+      }
+      const page = await stagePage(db, query, s.id, limit, undefined);
+      rows.push(...page.rows);
+      nextCursors[s.id] = page.nextCursor;
+    }
+  }
+
+  const truncated = Object.values(nextCursors).some((c) => c !== null);
   return {
-    stages: await listStagesWithCounts(db),
-    items: await buildCards(db, truncated ? rows.slice(0, limit) : rows),
+    stages: stages.map((s) => ({ ...s, matching: matching.get(s.id) ?? 0 })),
+    items: await buildCards(db, rows),
+    nextCursors,
+    nextCursor: query.stageId ? nextCursors[query.stageId] ?? null : null,
     truncated,
   };
 }
