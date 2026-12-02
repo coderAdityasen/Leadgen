@@ -133,6 +133,30 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
       ...(automatedCapped ? [] : ["ai_reply", "sequence"]),
     ];
 
+    // Rows held back only by today's cap move to tomorrow's first open minute. Before, they
+    // kept their old due time and the 6-hour catch-up sweep expired them (and stopped their
+    // sequences), so enrolling more leads than the daily cap silently dropped most of them.
+    // AI replies are never rolled to another day (same rule as quiet hours): they are cancelled.
+    let capHorizon = nowMs;
+    if (automatedCapped || manualCapped) {
+      const rollKinds = [
+        ...(manualCapped ? ["manual", "scheduled"] : []),
+        ...(automatedCapped ? ["sequence"] : []),
+      ];
+      if (rollKinds.length > 0) {
+        const tomorrowOpen = nextOpenAtOrAfter(nowMs + msUntilLocalMidnight(nowMs, timezone) + 1000, policy, timezone);
+        capHorizon = tomorrowOpen;
+        await db.prepare(
+          `UPDATE outbound_queue SET due_at = ? WHERE status = 'queued' AND due_at <= ? AND kind IN (${rollKinds.map(() => "?").join(", ")})`
+        ).run(tomorrowOpen, nowMs, ...rollKinds);
+      }
+      if (automatedCapped) {
+        await db.prepare(
+          "UPDATE outbound_queue SET status = 'cancelled', last_error = 'daily_cap' WHERE status = 'queued' AND due_at <= ? AND kind = 'ai_reply'"
+        ).run(nowMs);
+      }
+    }
+
     // Candidates: due queued rows, human messages first (manual > scheduled > AI reply > drip),
     // then oldest due. Automated rows of paused leads can never go, so they never take a slot.
     const candidates = allowedKinds.length === 0
@@ -158,7 +182,7 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
           .prepare(
             `SELECT 1 AS x FROM outbound_queue WHERE status = 'queued' AND due_at <= ? AND kind IN (${cappedKinds.map(() => "?").join(", ")}) LIMIT 1`
           )
-          .get(nowMs, ...cappedKinds);
+          .get(capHorizon, ...cappedKinds);
         if (held) {
           return {
             item: null,

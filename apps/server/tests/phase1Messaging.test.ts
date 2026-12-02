@@ -346,6 +346,28 @@ describe("Phase 1 messaging correctness (API + queue)", () => {
     expect(res2.reason).toBe("cap");
   });
 
+  it("drip rows held by the daily cap roll to tomorrow instead of expiring (and stopping their sequences)", async () => {
+    const now = Date.now();
+    for (let i = 0; i < 5; i++) await queueRow(`out_cap_${i}`, "sequence", now - 3600_000 + i);
+    await queueRow("out_cap_ai", "ai_reply", now - 1000);
+    const day = new Intl.DateTimeFormat("en-CA", { timeZone: "UTC" }).format(new Date(now));
+    await db.prepare("INSERT INTO daily_counter (day_local, automated_count, manual_count) VALUES (?, 80, 0)").run(day);
+
+    await claimNext(db, deviceId, now);
+    const rows = await db.prepare("SELECT id, status, due_at FROM outbound_queue ORDER BY id").all() as any[];
+    const seq = rows.filter((r) => r.id.startsWith("out_cap_") && r.id !== "out_cap_ai");
+    const nextMidnight = Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth(), new Date(now).getUTCDate() + 1);
+    for (const r of seq) {
+      expect(r.status).toBe("queued");
+      expect(r.due_at).toBeGreaterThanOrEqual(nextMidnight);
+    }
+    expect(rows.find((r) => r.id === "out_cap_ai").status).toBe("cancelled"); // AI replies never roll over
+
+    // The 6-hour catch-up sweep no longer kills them
+    const { sweepExpiredQueueRows } = await import("../src/sweeper.js");
+    expect(await sweepExpiredQueueRows(db)).toBe(0);
+  });
+
   it("human messages jump the drip backlog: manual > scheduled > ai_reply > sequence", async () => {
     const now = Date.now();
     await queueRow("out_a_seq", "sequence", now - 50_000);
