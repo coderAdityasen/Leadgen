@@ -9,6 +9,8 @@ export interface BoardStage {
   name: string;
   position: number;
   count: number;
+  /** Leads in this stage matching the current search/filters (server-side). */
+  matching?: number;
 }
 
 export interface LeadCard {
@@ -58,6 +60,9 @@ export interface BoardResponse {
   stages: BoardStage[];
   items: LeadCard[];
   truncated: boolean;
+  /** Cursor for the next page of each stage, null when the stage is fully loaded. */
+  nextCursors?: Record<string, string | null>;
+  nextCursor?: string | null;
 }
 
 export interface SequenceBrief {
