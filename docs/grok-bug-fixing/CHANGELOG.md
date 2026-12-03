@@ -8,6 +8,62 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | P2 | Scale: paginated per-stage board, server filters/counts, `POST /leads/bulk`, CSV import | ✅ |
 | P3 | Team: agent role, invites, assignment, round-robin, scoping, sent-by | ⏳ (not started) |
 | P4 | Lead source / campaign / tags + source report | ✅ |
+| D1 | Personalisation: no "Hi +91…" / literal `{{display_name}}` (2026-12-03 complaint) | ✅ |
+| N3 | Duplicate hidden-number vs phone lead: warning + merge | ✅ |
+
+## 2026-12-03: personalisation fix (D2C brand complaint), N3 merge, N6
+
+Merged to `main` since last run: PR #1 (`ad45ddb`) with P1, P2, P4 and N1/N2/N4/N5.
+
+### Bug D1: customers greeted as "Hi +919876543210" or "Hi {{display_name}}"
+
+*Found:* `renderStepBody` (`routes/sequences.ts`) put `lead.display_name` into
+`{{display_name}}` as-is, so imported leads without a name (`name_is_placeholder = 1`, name =
+phone) and hidden-number contacts ("WhatsApp contact (hidden number …1234)") got that string in
+the drip. Manual sends and scheduled messages (`routes/outbound.ts`) never filled tokens at all,
+so a quick reply inserted on the lead page went out with a literal `{{display_name}}`.
+
+*Fix (`3b9308f`):*
+* New `src/template.ts`: `renderTemplate`, `greetingName`, `firstName`, `looksLikePlaceholderName`,
+  `invalidTemplateToken`. Placeholder / phone-like / hidden-number names use the desk's greeting
+  fallback (default "there"); a leading WhatsApp "~" is stripped.
+* New token `{{first_name}}` (first word; "Dr. Anil" keeps the title).
+* Migration `009`: `desk_policy.name_fallback`; `nameFallback` on GET/PUT `/desk-policy`
+  (1–40 chars); Settings → "Greeting for leads without a name".
+* Sequence step 0 (enroll) and later steps (ack) pass the lead row + fallback; manual send-now
+  and scheduled messages render tokens when queued and reject unknown tokens (400).
+* Web: `{{first_name}}` button in sequence editor, quick replies accept and preview it.
+
+### New bugs found and fixed
+
+* **N6. A sender id ending in `@lid` became a phone number.** `routes/inbound.ts` took
+  `senderJid` as a phone jid whatever its suffix, so a hidden-number id like `123456789012345@lid`
+  became the "phone" `+123456789012345` (fake E.164 + wa_jid). The current bridge does not send
+  that shape, but any other client / future bridge would corrupt leads. *Fix:* `@lid` sender ids
+  are treated as lids only.
+* **Single-lead archive left `stop_reason` empty** (open minor from P2). *Fix:* sets
+  `stop_reason = 'archived'` and `last_error = 'archived'` like bulk archive.
+
+### N3: duplicate hidden-number vs phone lead (`4de5289`)
+
+* Migration `010`: `lead.possible_duplicate_of`, `lead.merged_into`.
+* Inbound: when a hidden-number lead's phone / jid is revealed and already belongs to another
+  lead, the hidden lead is flagged `possible_duplicate_of` (never auto-merged; phone not stolen).
+* `POST /leads/:id/merge {otherLeadId}` (`src/merge.ts`, one transaction): phone rows folded into
+  one row (lid + jid + E.164) when compatible, else kept as secondary numbers; messages, queue,
+  scheduled, sequence history, tags moved; only one active sequence survives (other cancelled,
+  `stop_reason = 'merged'`); empty fields filled, notes appended, real name beats placeholder,
+  Do Not Message sticky (queued rows cancelled); the other lead is archived with `merged_into`.
+  `POST /leads/:id/dismiss-duplicate` for "not the same person".
+* Web: "Possible duplicate" badge on cards; banner on the lead page with Merge / Not the same.
+
+### Tests
+
+* Vitest: 25 files, 188 passed, 1 skipped (was 172). libSQL: 187 passed, 2 skipped. New:
+  `tests/personalization.test.ts` (12), `tests/leadMerge.test.ts` (4); `db.test.ts` (10
+  migrations), `leads.test.ts` (`{{first_name}}` is now valid).
+* `npm run typecheck`, `npm run build`: clean.
+* Fake-WhatsApp e2e on this branch's server + extension: 22/22 PASS, 0 findings.
 
 ## 2026-12-02: Phase 4 (lead source, campaign, tags)
 
