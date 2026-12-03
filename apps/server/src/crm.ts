@@ -5,6 +5,7 @@
 import type { Db } from "./db.js";
 import { generateUlid } from "@leaddesk/shared";
 import { parseAndNormalizePhone } from "./phone.js";
+import { addLeadTags, canonicalSource, normalizeTags, removeLeadTags, setLeadTags, tagsFor } from "./leadSource.js";
 
 export type Result<T> =
   | { ok: true; value: T }
@@ -32,6 +33,16 @@ export interface LeadCard {
   requireApproval: boolean;
   automationPaused: boolean;
   doNotMessage: boolean;
+  /** Why messaging is off: 'opt_out_keyword' (the customer sent STOP) or 'operator'. */
+  doNotMessageReason: string | null;
+  /** The contact's WhatsApp name, as last seen. */
+  waContactName: string | null;
+  /** True when WhatsApp hides this contact's phone number (@lid only). */
+  hiddenNumber: boolean;
+  /** Where the lead came from (an option of the desk's Source list), campaign and tags. */
+  source: string | null;
+  campaign: string | null;
+  tags: string[];
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;
@@ -60,6 +71,16 @@ export interface LeadCard {
 
 const iso = (ms: number | null | undefined) => (ms ? new Date(ms).toISOString() : null);
 
+/** Run a query per chunk of ids (SQLite caps bound variables) and concatenate the rows. */
+async function inChunks(ids: string[], run: (chunk: string[], marks: string) => Promise<unknown[]>, size = 400): Promise<any[]> {
+  const out: any[] = [];
+  for (let i = 0; i < ids.length; i += size) {
+    const chunk = ids.slice(i, i + size);
+    out.push(...(await run(chunk, chunk.map(() => "?").join(", "))));
+  }
+  return out;
+}
+
 export async function listStagesWithCounts(db: Db): Promise<StageWithCount[]> {
   return await db
     .prepare(`
@@ -87,18 +108,22 @@ export async function listSequencesBrief(db: Db) {
 async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
   if (rows.length === 0) return [];
   const ids = new Set(rows.map((r) => r.id as string));
+  const idList = [...ids];
 
+  // Only this page's leads (was: every active enrollment / pending row of the account).
   const enrollments = new Map<string, LeadCard["enrollment"]>();
-  const enrRows = await db
-    .prepare(`
-      SELECT e.id, e.lead_id, e.sequence_id, q.name AS sequence_name, st.position AS step_position,
-        (SELECT COUNT(*) FROM sequence_step x WHERE x.sequence_id = e.sequence_id) AS total_steps
-      FROM sequence_enrollment e
-      JOIN sequence q ON q.id = e.sequence_id
-      LEFT JOIN sequence_step st ON st.id = e.current_step_id
-      WHERE e.status = 'active'
-    `)
-    .all() as any[];
+  const enrRows = await inChunks(idList, (chunk, marks) =>
+    db
+      .prepare(`
+        SELECT e.id, e.lead_id, e.sequence_id, q.name AS sequence_name, st.position AS step_position,
+          (SELECT COUNT(*) FROM sequence_step x WHERE x.sequence_id = e.sequence_id) AS total_steps
+        FROM sequence_enrollment e
+        JOIN sequence q ON q.id = e.sequence_id
+        LEFT JOIN sequence_step st ON st.id = e.current_step_id
+        WHERE e.status = 'active' AND e.lead_id IN (${marks})
+      `)
+      .all(...chunk)
+  );
   for (const e of enrRows) {
     if (!ids.has(e.lead_id)) continue;
     enrollments.set(e.lead_id, {
@@ -112,13 +137,14 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
 
   const nextByLead = new Map<string, LeadCard["nextMessage"]>();
   const scheduledByLead = new Map<string, number>();
-  const pending = await db
-    .prepare(`
-      SELECT id, lead_id, kind, body, due_at, status FROM outbound_queue
-      WHERE status IN ('queued', 'needs_approval', 'claimed') AND lead_id IS NOT NULL
-      ORDER BY due_at ASC, id ASC
-    `)
-    .all() as any[];
+  const pending = (await inChunks(idList, (chunk, marks) =>
+    db
+      .prepare(`
+        SELECT id, lead_id, kind, body, due_at, status FROM outbound_queue
+        WHERE status IN ('queued', 'needs_approval', 'claimed') AND lead_id IN (${marks})
+      `)
+      .all(...chunk)
+  )).sort((a: any, b: any) => a.due_at - b.due_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   for (const o of pending) {
     if (!ids.has(o.lead_id)) continue;
     if (!nextByLead.has(o.lead_id)) {
@@ -135,6 +161,8 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     }
   }
 
+  const tagMap = await tagsFor(db, idList);
+
   return rows.map((r) => ({
     id: r.id,
     displayName: r.display_name,
@@ -147,6 +175,12 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     requireApproval: Boolean(r.require_approval),
     automationPaused: Boolean(r.automation_paused),
     doNotMessage: Boolean(r.do_not_message),
+    doNotMessageReason: r.do_not_message_reason ?? null,
+    waContactName: r.wa_contact_name ?? null,
+    hiddenNumber: !r.primary_e164,
+    source: r.source ?? null,
+    campaign: r.campaign ?? null,
+    tags: tagMap.get(r.id) ?? [],
     archivedAt: iso(r.archived_at),
     primaryPhone: r.primary_e164 ?? null,
     waJid: r.primary_wa_jid ?? null,
@@ -175,41 +209,179 @@ export async function getLeadCard(db: Db, leadId: string): Promise<LeadCard | nu
   return row ? (await buildCards(db, [row]))[0]! : null;
 }
 
-export interface BoardQuery {
+export type Tri = "yes" | "no";
+
+/** Filters shared by the board, bulk actions ("select all matching") and counts. */
+export interface BoardFilter {
   q?: string;
   stageId?: string;
   includeArchived?: boolean;
-  limit?: number;
+  ai?: Tri;
+  auto?: Tri;
+  inSequence?: Tri;
+  doNotMessage?: Tri;
+  /** Exact source; "__none__" = leads without a source. */
+  source?: string;
+  campaign?: string;
+  tag?: string;
 }
 
-/** Everything the stage board needs in one call: stage counts plus enriched lead cards. */
-export async function getBoard(db: Db, query: BoardQuery) {
-  const conditions: string[] = [];
+export interface BoardQuery extends BoardFilter {
+  /** Page size. With stageId: that stage's page (default 100, max 500). Without: per stage (default 50, max 200). */
+  limit?: number;
+  /** Opaque cursor from a previous page (only with stageId). */
+  cursor?: string;
+}
+
+const triOf = (v: unknown): Tri | undefined => (v === "yes" || v === "true" ? "yes" : v === "no" || v === "false" ? "no" : undefined);
+
+/** Parse filter query params / JSON (strings "yes"/"no"/"true"/"false" or booleans). */
+export function parseBoardFilter(raw: Record<string, unknown> | null | undefined): BoardFilter {
+  const r = raw ?? {};
+  const tri = (k: string) => (typeof r[k] === "boolean" ? (r[k] ? "yes" : "no") : triOf(r[k]));
+  return {
+    q: typeof r["q"] === "string" ? r["q"] : undefined,
+    stageId: typeof r["stageId"] === "string" && r["stageId"] ? r["stageId"] : undefined,
+    includeArchived: r["includeArchived"] === true || r["includeArchived"] === "true",
+    ai: tri("ai"),
+    auto: tri("auto"),
+    inSequence: tri("inSequence"),
+    doNotMessage: tri("doNotMessage"),
+    source: typeof r["source"] === "string" && r["source"] ? r["source"] : undefined,
+    campaign: typeof r["campaign"] === "string" && r["campaign"] ? r["campaign"] : undefined,
+    tag: typeof r["tag"] === "string" && r["tag"] ? r["tag"].trim().toLowerCase() : undefined,
+  };
+}
+
+/** WHERE parts for a filter (expects `lead l` joined with primary phone `p`). */
+export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = { withStage: true }) {
+  const where: string[] = [];
   const params: (string | number)[] = [];
-  if (!query.includeArchived) conditions.push("l.archived_at IS NULL");
-  if (query.stageId) {
-    conditions.push("l.stage_id = ?");
-    params.push(query.stageId);
+  if (!f.includeArchived) where.push("l.archived_at IS NULL");
+  if (opts.withStage && f.stageId) {
+    where.push("l.stage_id = ?");
+    params.push(f.stageId);
   }
-  const q = query.q?.trim();
+  const q = f.q?.trim();
   if (q) {
     const term = `%${q}%`;
     const digits = q.replace(/\D/g, "");
-    conditions.push(
+    where.push(
       `(l.display_name LIKE ? OR l.email LIKE ? OR l.company LIKE ? OR l.notes LIKE ?${digits ? " OR p.e164 LIKE ?" : ""})`
     );
     params.push(term, term, term, term);
     if (digits) params.push(`%${digits}%`);
   }
-  const where = conditions.length ? `WHERE ${conditions.join(" AND ")}` : "";
-  const limit = Math.min(Math.max(query.limit ?? 500, 1), 1000);
+  if (f.ai) where.push(`l.ai_enabled = ${f.ai === "yes" ? 1 : 0}`);
+  if (f.auto) where.push(`l.automation_paused = ${f.auto === "yes" ? 0 : 1}`);
+  if (f.doNotMessage) where.push(`l.do_not_message = ${f.doNotMessage === "yes" ? 1 : 0}`);
+  if (f.source === "__none__") where.push("l.source IS NULL");
+  else if (f.source) {
+    where.push("l.source = ? COLLATE NOCASE");
+    params.push(f.source);
+  }
+  if (f.campaign) {
+    where.push("l.campaign = ? COLLATE NOCASE");
+    params.push(f.campaign);
+  }
+  if (f.tag) {
+    where.push("EXISTS (SELECT 1 FROM lead_tag t WHERE t.lead_id = l.id AND t.tag = ?)");
+    params.push(f.tag);
+  }
+  if (f.inSequence) {
+    where.push(
+      `${f.inSequence === "yes" ? "" : "NOT "}EXISTS (SELECT 1 FROM sequence_enrollment e WHERE e.lead_id = l.id AND e.status = 'active')`
+    );
+  }
+  return { where, params };
+}
+
+const LEAD_FROM = `FROM lead l LEFT JOIN phone_identity p ON p.lead_id = l.id AND p.is_primary = 1`;
+
+function encodeCursor(row: { created_at: number; id: string }): string {
+  return Buffer.from(`${row.created_at}:${row.id}`).toString("base64url");
+}
+function decodeCursor(cursor: string | undefined): { createdAt: number; id: string } | null {
+  if (!cursor) return null;
+  try {
+    const [ts, id] = Buffer.from(cursor, "base64url").toString("utf8").split(":");
+    const createdAt = Number(ts);
+    if (!Number.isFinite(createdAt) || !id) return null;
+    return { createdAt, id };
+  } catch {
+    return null;
+  }
+}
+
+/** Ids of every lead matching a filter, newest first (bulk "select all matching"). */
+export async function idsMatching(db: Db, f: BoardFilter, max: number): Promise<string[]> {
+  const { where, params } = filterConditions(f);
   const rows = await db
-    .prepare(`${LEAD_SELECT} ${where} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`)
+    .prepare(`SELECT l.id ${LEAD_FROM} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`)
+    .all(...params, max + 1) as { id: string }[];
+  return rows.map((r) => r.id);
+}
+
+/** Per-stage count of leads matching the filter (ignores the filter's stageId). */
+export async function matchingCounts(db: Db, f: BoardFilter): Promise<Map<string, number>> {
+  const { where, params } = filterConditions(f, { withStage: false });
+  const rows = await db
+    .prepare(`SELECT l.stage_id AS stage_id, COUNT(*) AS n ${LEAD_FROM} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} GROUP BY l.stage_id`)
+    .all(...params) as { stage_id: string; n: number }[];
+  return new Map(rows.map((r) => [r.stage_id, Number(r.n)]));
+}
+
+async function stagePage(db: Db, f: BoardFilter, stageId: string, limit: number, cursor: string | undefined) {
+  const { where, params } = filterConditions({ ...f, stageId });
+  const c = decodeCursor(cursor);
+  if (c) {
+    where.push("(l.created_at < ? OR (l.created_at = ? AND l.id < ?))");
+    params.push(c.createdAt, c.createdAt, c.id);
+  }
+  const rows = await db
+    .prepare(`${LEAD_SELECT} WHERE ${where.join(" AND ")} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`)
     .all(...params, limit + 1) as any[];
-  const truncated = rows.length > limit;
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  return { rows: page, nextCursor: hasMore ? encodeCursor(page[page.length - 1]) : null };
+}
+
+/**
+ * Everything the stage board needs: stage totals, per-stage matching counts (same filters as
+ * the cards, computed in SQL) and cards paged per stage, so no stage is starved by newer
+ * leads in other stages. Before, the board loaded the newest 500 leads of the whole account
+ * and filtered/counted them in the browser.
+ */
+export async function getBoard(db: Db, query: BoardQuery) {
+  const stages = await listStagesWithCounts(db);
+  const matching = await matchingCounts(db, query);
+  const nextCursors: Record<string, string | null> = {};
+  const rows: any[] = [];
+
+  if (query.stageId) {
+    const limit = Math.min(Math.max(query.limit ?? 100, 1), 500);
+    const page = await stagePage(db, query, query.stageId, limit, query.cursor);
+    rows.push(...page.rows);
+    nextCursors[query.stageId] = page.nextCursor;
+  } else {
+    const limit = Math.min(Math.max(query.limit ?? 50, 1), 200);
+    for (const s of stages) {
+      if (!matching.get(s.id)) {
+        nextCursors[s.id] = null;
+        continue;
+      }
+      const page = await stagePage(db, query, s.id, limit, undefined);
+      rows.push(...page.rows);
+      nextCursors[s.id] = page.nextCursor;
+    }
+  }
+
+  const truncated = Object.values(nextCursors).some((c) => c !== null);
   return {
-    stages: await listStagesWithCounts(db),
-    items: await buildCards(db, truncated ? rows.slice(0, limit) : rows),
+    stages: stages.map((s) => ({ ...s, matching: matching.get(s.id) ?? 0 })),
+    items: await buildCards(db, rows),
+    nextCursors,
+    nextCursor: query.stageId ? nextCursors[query.stageId] ?? null : null,
     truncated,
   };
 }
@@ -221,6 +393,41 @@ const optionalText = (value: unknown, field: string, max: number): Result<string
   if (trimmed.length > max) return fail(400, "validation", `${field} must be at most ${max} characters.`);
   return { ok: true, value: trimmed || null };
 };
+
+export interface SourceFields {
+  source?: string | null;
+  campaign?: string | null;
+  tags?: string[];
+  addTags?: string[];
+  removeTags?: string[];
+}
+
+/** Validate source (must be a Source option; null clears), campaign, tags / addTags / removeTags. */
+export async function checkSourceFields(db: Db, b: Record<string, unknown>): Promise<Result<SourceFields>> {
+  const out: SourceFields = {};
+  if (b["source"] !== undefined) {
+    if (b["source"] === null || b["source"] === "") out.source = null;
+    else if (typeof b["source"] !== "string") return fail(400, "validation", "source must be a string or null.");
+    else {
+      const name = await canonicalSource(db, b["source"]);
+      if (!name) return fail(400, "validation", `Unknown source "${b["source"]}". Add it under Settings → Lead sources first.`);
+      out.source = name;
+    }
+  }
+  if (b["campaign"] !== undefined) {
+    if (b["campaign"] === null || b["campaign"] === "") out.campaign = null;
+    else if (typeof b["campaign"] !== "string" || b["campaign"].trim().length > 120) {
+      return fail(400, "validation", "campaign must be a string of at most 120 characters.");
+    } else out.campaign = b["campaign"].replace(/\s+/g, " ").trim();
+  }
+  for (const key of ["tags", "addTags", "removeTags"] as const) {
+    if (b[key] === undefined) continue;
+    const tags = normalizeTags(b[key]);
+    if (!tags) return fail(400, "validation", `${key} must be an array of at most 20 tags, each up to 40 characters.`);
+    out[key] = tags;
+  }
+  return { ok: true, value: out };
+}
 
 /** Validate optional email/company inputs (shared with POST /leads). */
 export function checkContactFields(email: unknown, company: unknown): Result<null> {
@@ -276,6 +483,9 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
       return fail(400, "validation", "Invalid stageId.");
     }
   }
+  const sourceFields = await checkSourceFields(db, b);
+  if (!sourceFields.ok) return sourceFields;
+  const sf = sourceFields.value;
 
   const now = Date.now();
   const flag = (key: string, current: number) => (b[key] !== undefined ? (b[key] ? 1 : 0) : current);
@@ -286,7 +496,9 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
     await db.prepare(`
       UPDATE lead
       SET display_name = ?, notes = ?, stage_id = ?, ai_enabled = ?, require_approval = ?,
-          automation_paused = ?, do_not_message = ?, email = ?, company = ?, stage_changed_at = ?, updated_at = ?
+          automation_paused = ?, do_not_message = ?, email = ?, company = ?, stage_changed_at = ?, updated_at = ?,
+          name_is_placeholder = ?, do_not_message_reason = ?, do_not_message_at = ?,
+          source = ?, campaign = ?
       WHERE id = ?
     `).run(
       typeof b["displayName"] === "string" ? b["displayName"].trim() : lead.display_name,
@@ -300,8 +512,24 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
       company,
       stageChangedAt,
       now,
+      typeof b["displayName"] === "string" ? 0 : lead.name_is_placeholder ?? 0,
+      b["doNotMessage"] === false
+        ? null
+        : b["doNotMessage"] === true && !lead.do_not_message
+          ? "operator"
+          : lead.do_not_message_reason ?? null,
+      b["doNotMessage"] === false
+        ? null
+        : b["doNotMessage"] === true && !lead.do_not_message
+          ? now
+          : lead.do_not_message_at ?? null,
+      sf.source !== undefined ? sf.source : lead.source ?? null,
+      sf.campaign !== undefined ? sf.campaign : lead.campaign ?? null,
       leadId
     );
+    if (sf.tags) await setLeadTags(db, leadId, sf.tags);
+    if (sf.addTags) await addLeadTags(db, leadId, sf.addTags);
+    if (sf.removeTags) await removeLeadTags(db, leadId, sf.removeTags);
 
     // doNotMessage = true cancels queued and needs_approval outbound rows and active sequence enrollments
     if (b["doNotMessage"] === true) {
@@ -318,6 +546,19 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
   });
 
   return { ok: true, value: null };
+}
+
+/** The desk's source for leads created from WhatsApp (null when unset or no longer an option). */
+export async function defaultInboundSource(db: Db): Promise<string | null> {
+  const row = await db.prepare("SELECT default_inbound_source AS s FROM desk_policy WHERE id = 1").get() as { s: string | null } | undefined;
+  return row?.s ? await canonicalSource(db, row.s) : null;
+}
+
+/** Display name for a lead that nobody named: the phone, or a hidden-number label. */
+export function placeholderName(phoneUser: string | null, lid: string | null, jid: string | null): string {
+  if (phoneUser) return `+${phoneUser}`;
+  const id = (lid || jid || "").replace(/@.*$/, "");
+  return id ? `WhatsApp contact (hidden number …${id.slice(-4)})` : "WhatsApp contact";
 }
 
 export interface ContactRef {
@@ -355,6 +596,9 @@ export async function createLeadFromContact(
     notes?: unknown;
     email?: unknown;
     company?: unknown;
+    source?: unknown;
+    campaign?: unknown;
+    tags?: unknown;
   }
 ): Promise<Result<string>> {
   const { lid, jid, digits } = normalizeContact(input);
@@ -375,10 +619,10 @@ export async function createLeadFromContact(
       e164 = null; // keep the WhatsApp ids; the number may be a non-dialable lid user part
     }
   }
-  const displayName =
-    typeof input.displayName === "string" && input.displayName.trim()
-      ? input.displayName.trim().slice(0, 200)
-      : e164 ?? jid ?? lid!;
+  const namedByOperator = typeof input.displayName === "string" && input.displayName.trim().length > 0;
+  const displayName = namedByOperator
+    ? (input.displayName as string).trim().slice(0, 200)
+    : e164 ?? placeholderName(null, lid, jid);
 
   let stageId = typeof input.stageId === "string" ? input.stageId : null;
   if (stageId && !await db.prepare("SELECT id FROM stage WHERE id = ?").get(stageId)) {
@@ -396,14 +640,25 @@ export async function createLeadFromContact(
     input.company === undefined ? { ok: true as const, value: null } : optionalText(input.company, "company", 200);
   if (!company.ok) return company;
 
+  const src = await checkSourceFields(db, {
+    source: input.source,
+    campaign: input.campaign,
+    tags: input.tags,
+  } as Record<string, unknown>);
+  if (!src.ok) return src;
+  const source = src.value.source !== undefined ? src.value.source : await defaultInboundSource(db);
+
   const leadId = generateUlid("led");
   const now = Date.now();
   await db.transaction(async () => {
     await db.prepare(`
       INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused,
-        do_not_message, archived_at, created_at, updated_at, email, company, stage_changed_at)
-      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?)
-    `).run(leadId, displayName, notes, stageId, now, now, email.value, company.value, now);
+        do_not_message, archived_at, created_at, updated_at, email, company, stage_changed_at, name_is_placeholder,
+        source, campaign)
+      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(leadId, displayName, notes, stageId, now, now, email.value, company.value, now, namedByOperator ? 0 : 1,
+      source, src.value.campaign ?? null);
+    if (src.value.tags?.length) await setLeadTags(db, leadId, src.value.tags);
     await db.prepare(`
       INSERT INTO phone_identity (id, lead_id, e164, wa_jid, wa_lid, is_primary, created_at)
       VALUES (?, ?, ?, ?, ?, 1, ?)

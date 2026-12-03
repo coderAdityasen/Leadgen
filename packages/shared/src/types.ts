@@ -25,6 +25,10 @@ export type InboundObserved = {
   body: string;
   waTimestampMs: number;
   chatKind: "direct" | "group" | "broadcast" | "other";
+  /** WhatsApp name of the other party (push name / saved contact name), when the page knows it. */
+  contactName?: string | null;
+  /** True when the bridge picked this up late (startup buffer or unread backfill), not live. */
+  backfill?: boolean;
 };
 
 export type ActiveChatKind = "direct" | "group" | "broadcast" | "other";
@@ -108,4 +112,8 @@ export type InboundWire = {
   chatKind: "direct" | "group" | "broadcast" | "other";
   fromJid: string;
   toJid: string;
+  /** WhatsApp name of the other party, optional (older extensions do not send it). */
+  contactName?: string | null;
+  /** Message was delivered late by the bridge (startup buffer / backfill). */
+  backfill?: boolean;
 };

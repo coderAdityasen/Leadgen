@@ -9,6 +9,14 @@ export interface DeskPolicy {
   min_same_lead_gap_seconds: number;
   ai_hourly_cap: number;
   max_catchup_age_seconds: number;
+  /** Comma separated opt-out keywords (migration 006). */
+  opt_out_keywords?: string;
+  /** Comma separated opt-in keywords (migration 006). */
+  opt_in_keywords?: string;
+  /** 1 = a customer reply stops the active sequence (migration 006). */
+  stop_sequence_on_reply?: number;
+  /** Source for leads created from WhatsApp (migration 008). */
+  default_inbound_source?: string | null;
   updated_at: number;
 }
 

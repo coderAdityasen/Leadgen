@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { IconFilter } from "./icons.js";
+import { apiRequest } from "../api.js";
 
 export type TriState = "any" | "yes" | "no";
 
@@ -9,6 +10,9 @@ export interface BoardFilters {
   inSequence: TriState;
   doNotMessage: TriState;
   includeArchived: boolean;
+  /** Lead source name, "__none__" for leads with no source, "" for any. */
+  source: string;
+  tag: string;
 }
 
 export const DEFAULT_FILTERS: BoardFilters = {
@@ -17,6 +21,8 @@ export const DEFAULT_FILTERS: BoardFilters = {
   inSequence: "any",
   doNotMessage: "any",
   includeArchived: false,
+  source: "",
+  tag: "",
 };
 
 export function activeFilterCount(f: BoardFilters): number {
@@ -25,11 +31,13 @@ export function activeFilterCount(f: BoardFilters): number {
     (f.auto !== "any" ? 1 : 0) +
     (f.inSequence !== "any" ? 1 : 0) +
     (f.doNotMessage !== "any" ? 1 : 0) +
-    (f.includeArchived ? 1 : 0)
+    (f.includeArchived ? 1 : 0) +
+    (f.source ? 1 : 0) +
+    (f.tag ? 1 : 0)
   );
 }
 
-const ROWS: { key: Exclude<keyof BoardFilters, "includeArchived">; label: string; yes: string; no: string }[] = [
+const ROWS: { key: "ai" | "auto" | "inSequence" | "doNotMessage"; label: string; yes: string; no: string }[] = [
   { key: "ai", label: "AI reply", yes: "On", no: "Off" },
   { key: "auto", label: "Auto follow-up", yes: "On", no: "Off" },
   { key: "inSequence", label: "In a sequence", yes: "Yes", no: "No" },
@@ -41,6 +49,14 @@ export function FilterPopover({ value, onChange }: { value: BoardFilters; onChan
   const wrapRef = useRef<HTMLDivElement>(null);
   const btnRef = useRef<HTMLButtonElement>(null);
   const count = activeFilterCount(value);
+  const [sources, setSources] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    if (!open || sources) return;
+    apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")
+      .then((r) => setSources(r.items.map((i) => i.name)))
+      .catch(() => setSources([]));
+  }, [open, sources]);
 
   useEffect(() => {
     if (!open) return;
@@ -112,6 +128,39 @@ export function FilterPopover({ value, onChange }: { value: BoardFilters; onChan
                 </div>
               </fieldset>
             ))}
+            <label className="flex flex-col gap-1 text-[12px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Source
+              <select
+                className="crm-ctl normal-case tracking-normal font-medium"
+                value={value.source}
+                onChange={(e) => onChange({ ...value, source: e.target.value })}
+              >
+                <option value="">Any source</option>
+                <option value="__none__">Not set</option>
+                {(sources ?? []).map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+                {value.source && value.source !== "__none__" && !(sources ?? []).includes(value.source) && (
+                  <option value={value.source}>{value.source}</option>
+                )}
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[12px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Tag
+              <input
+                key={value.tag}
+                type="text"
+                className="crm-ctl normal-case tracking-normal font-medium"
+                placeholder="e.g. vip"
+                defaultValue={value.tag}
+                onBlur={(e) => e.target.value.trim() !== value.tag && onChange({ ...value, tag: e.target.value.trim() })}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                }}
+              />
+            </label>
             <label className="flex cursor-pointer items-center gap-2 text-sm font-medium text-slate-700 dark:text-slate-300">
               <input
                 type="checkbox"

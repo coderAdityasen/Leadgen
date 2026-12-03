@@ -9,6 +9,8 @@ export interface BoardStage {
   name: string;
   position: number;
   count: number;
+  /** Leads in this stage matching the current search/filters (server-side). */
+  matching?: number;
 }
 
 export interface LeadCard {
@@ -23,6 +25,14 @@ export interface LeadCard {
   requireApproval: boolean;
   automationPaused: boolean;
   doNotMessage: boolean;
+  /** 'opt_out_keyword' when the customer sent STOP, 'operator' when the team set it. */
+  doNotMessageReason?: string | null;
+  waContactName?: string | null;
+  /** WhatsApp hides this contact's phone number (@lid only). */
+  hiddenNumber?: boolean;
+  source?: string | null;
+  campaign?: string | null;
+  tags?: string[];
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;
@@ -53,6 +63,9 @@ export interface BoardResponse {
   stages: BoardStage[];
   items: LeadCard[];
   truncated: boolean;
+  /** Cursor for the next page of each stage, null when the stage is fully loaded. */
+  nextCursors?: Record<string, string | null>;
+  nextCursor?: string | null;
 }
 
 export interface SequenceBrief {
@@ -65,9 +78,9 @@ export interface SequenceBrief {
 export type LeadPatch = Partial<
   Pick<
     LeadCard,
-    "displayName" | "notes" | "stageId" | "aiEnabled" | "requireApproval" | "automationPaused" | "doNotMessage" | "email" | "company"
+    "displayName" | "notes" | "stageId" | "aiEnabled" | "requireApproval" | "automationPaused" | "doNotMessage" | "email" | "company" | "source" | "campaign"
   >
->;
+> & { addTags?: string[]; removeTags?: string[]; tags?: string[] };
 
 /* ---------- Stage colours ---------- */
 

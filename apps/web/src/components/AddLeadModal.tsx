@@ -18,6 +18,16 @@ export function AddLeadModal({ stages, defaultStageId, onClose, onCreated }: Add
   const [company, setCompany] = useState("");
   const [stageId, setStageId] = useState(defaultStageId || stages[0]?.id || "");
   const [notes, setNotes] = useState("");
+  const [source, setSource] = useState("");
+  const [campaign, setCampaign] = useState("");
+  const [tags, setTags] = useState("");
+  const [sourceOptions, setSourceOptions] = useState<string[]>([]);
+
+  useEffect(() => {
+    apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")
+      .then((r) => setSourceOptions(r.items.map((i) => i.name)))
+      .catch(() => {});
+  }, []);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const firstRef = useRef<HTMLInputElement>(null);
@@ -56,6 +66,9 @@ export function AddLeadModal({ stages, defaultStageId, onClose, onCreated }: Add
           company: company.trim() || undefined,
           stageId: stageId || undefined,
           notes: notes.trim(),
+          source: source || undefined,
+          campaign: campaign.trim() || undefined,
+          tags: tags.trim() ? tags.split(",").map((t) => t.trim()).filter(Boolean) : undefined,
         }),
       });
       onCreated(res);
@@ -116,6 +129,27 @@ export function AddLeadModal({ stages, defaultStageId, onClose, onCreated }: Add
                   </option>
                 ))}
               </select>
+            </label>
+          </div>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+            <label className={field}>
+              Source
+              <select value={source} onChange={(e) => setSource(e.target.value)}>
+                <option value="">Not set</option>
+                {sourceOptions.map((s) => (
+                  <option key={s} value={s}>
+                    {s}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className={field}>
+              Campaign
+              <input type="text" value={campaign} onChange={(e) => setCampaign(e.target.value)} placeholder="e.g. Implant Nov – Meta" />
+            </label>
+            <label className={field}>
+              Tags
+              <input type="text" value={tags} onChange={(e) => setTags(e.target.value)} placeholder="vip, jee 2027" />
             </label>
           </div>
           <label className={field}>

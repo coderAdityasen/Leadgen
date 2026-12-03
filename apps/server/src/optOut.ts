@@ -1,0 +1,163 @@
+/**
+ * Opt-out (STOP) handling and "a reply stops the drip".
+ *
+ * A message opts the lead out only when the WHOLE message, normalised, equals one of the
+ * desk's opt-out keywords. "STOP", "Stop.", "stop 🙏" and "UNSUBSCRIBE!!" match; "please don't
+ * stop the demo" does not. That keeps false positives (losing a real lead) rare.
+ */
+import type { Db } from "./db.js";
+
+export const DEFAULT_OPT_OUT_KEYWORDS = [
+  "stop", "stop all", "stopall", "unsubscribe", "opt out", "optout", "remove me",
+  "dont message me", "do not message me", "band karo", "band kro", "mat bhejo", "message mat karo",
+];
+export const DEFAULT_OPT_IN_KEYWORDS = ["start", "unstop", "subscribe"];
+
+/** Lower case, strip everything that is not a letter/number/space, collapse spaces. */
+export function normalizeForKeyword(text: string): string {
+  return text
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/['’`]/g, "")
+    .replace(/[^\p{L}\p{N}\s]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function splitKeywords(csv: string): string[] {
+  return csv
+    .split(",")
+    .map((k) => normalizeForKeyword(k))
+    .filter((k) => k.length > 0);
+}
+
+/** Validate and normalise a keyword list from the API. Returns null when invalid. */
+export function normalizeKeywordList(input: unknown[]): string[] | null {
+  if (input.length > 30) return null;
+  const out: string[] = [];
+  for (const raw of input) {
+    if (typeof raw !== "string") return null;
+    const k = normalizeForKeyword(raw);
+    if (k.length < 1 || k.length > 40) return null;
+    if (!out.includes(k)) out.push(k);
+  }
+  return out;
+}
+
+export function matchesKeyword(text: string, keywords: string[]): boolean {
+  const n = normalizeForKeyword(text);
+  if (!n || n.length > 60) return false;
+  return keywords.includes(n);
+}
+
+export interface InboundRulePolicy {
+  opt_out_keywords?: string | null;
+  opt_in_keywords?: string | null;
+  stop_sequence_on_reply?: number | null;
+}
+
+export type InboundRuleOutcome = "opted_out" | "opted_in" | "replied" | null;
+
+/**
+ * Apply the side effects of a customer message (not fromMe) to its lead, idempotently:
+ *  - opt-out keyword: do_not_message = 1, stop active sequence, cancel everything queued;
+ *  - opt-in keyword: clears an opt-out that a keyword set (never one an operator set);
+ *  - any other reply: stop the active sequence when the desk policy says so.
+ * Only messages newer than the enrollment start stop it, so a late/backfilled old message
+ * never kills a drip the operator started after it.
+ */
+export async function applyInboundRules(
+  db: Db,
+  args: { leadId: string; text: string; waTimestampMs: number; nowMs: number; policy: InboundRulePolicy }
+): Promise<InboundRuleOutcome> {
+  const { leadId, text, waTimestampMs, nowMs, policy } = args;
+  const optOut = splitKeywords(policy.opt_out_keywords ?? DEFAULT_OPT_OUT_KEYWORDS.join(","));
+  const optIn = splitKeywords(policy.opt_in_keywords ?? DEFAULT_OPT_IN_KEYWORDS.join(","));
+
+  return await db.transaction(async () => {
+    const lead = (await db
+      .prepare("SELECT id, do_not_message, do_not_message_reason, do_not_message_at FROM lead WHERE id = ?")
+      .get(leadId)) as
+      | { id: string; do_not_message: number; do_not_message_reason: string | null; do_not_message_at: number | null }
+      | undefined;
+    if (!lead) return null;
+
+    if (matchesKeyword(text, optOut)) {
+      if (!lead.do_not_message) {
+        await db
+          .prepare(
+            "UPDATE lead SET do_not_message = 1, do_not_message_reason = 'opt_out_keyword', do_not_message_at = ?, updated_at = ? WHERE id = ?"
+          )
+          .run(waTimestampMs, nowMs, leadId);
+      }
+      await stopLeadAutomation(db, leadId, "opted_out", nowMs, { cancelAllQueued: true });
+      return "opted_out";
+    }
+
+    if (matchesKeyword(text, optIn)) {
+      // Only undo a keyword opt-out, and only with a message newer than that opt-out.
+      if (
+        lead.do_not_message &&
+        lead.do_not_message_reason === "opt_out_keyword" &&
+        (lead.do_not_message_at == null || waTimestampMs > lead.do_not_message_at)
+      ) {
+        await db
+          .prepare(
+            "UPDATE lead SET do_not_message = 0, do_not_message_reason = NULL, do_not_message_at = NULL, updated_at = ? WHERE id = ?"
+          )
+          .run(nowMs, leadId);
+        return "opted_in";
+      }
+    }
+
+    if ((policy.stop_sequence_on_reply ?? 1) && !lead.do_not_message) {
+      const stopped = await stopLeadAutomation(db, leadId, "replied", nowMs, {
+        cancelAllQueued: false,
+        onlyIfStartedBefore: waTimestampMs,
+      });
+      if (stopped) return "replied";
+    }
+    return null;
+  });
+}
+
+/**
+ * Stop the lead's active enrollment and cancel its unsent rows. With cancelAllQueued, every
+ * unsent outbound row of the lead (manual, scheduled, AI drafts) is cancelled too.
+ * Returns true when an active enrollment was stopped.
+ */
+export async function stopLeadAutomation(
+  db: Db,
+  leadId: string,
+  reason: string,
+  nowMs: number,
+  opts: { cancelAllQueued: boolean; onlyIfStartedBefore?: number }
+): Promise<boolean> {
+  const enrollment = (await db
+    .prepare("SELECT id, started_at FROM sequence_enrollment WHERE lead_id = ? AND status = 'active'")
+    .get(leadId)) as { id: string; started_at: number } | undefined;
+
+  let stopped = false;
+  if (enrollment && (opts.onlyIfStartedBefore == null || enrollment.started_at < opts.onlyIfStartedBefore)) {
+    await db
+      .prepare(
+        "UPDATE sequence_enrollment SET status = 'stopped', stopped_at = ?, stop_reason = ? WHERE id = ? AND status = 'active'"
+      )
+      .run(nowMs, reason, enrollment.id);
+    await db
+      .prepare(
+        "UPDATE outbound_queue SET status = 'cancelled', last_error = ? WHERE enrollment_id = ? AND status IN ('queued', 'needs_approval')"
+      )
+      .run(reason, enrollment.id);
+    stopped = true;
+  }
+
+  if (opts.cancelAllQueued) {
+    await db
+      .prepare(
+        "UPDATE outbound_queue SET status = 'cancelled', last_error = ? WHERE lead_id = ? AND status IN ('queued', 'needs_approval')"
+      )
+      .run(reason, leadId);
+  }
+  return stopped;
+}

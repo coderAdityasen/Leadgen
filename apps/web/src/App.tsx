@@ -10,6 +10,7 @@ import { LeadDetailView } from "./views/LeadDetailView.js";
 import { StagesView } from "./views/StagesView.js";
 import { RepliesView } from "./views/RepliesView.js";
 import { SettingsView } from "./views/SettingsView.js";
+import { SourcesView } from "./views/SourcesView.js";
 import { QueueView } from "./views/QueueView.js";
 import { ConnectionView } from "./views/ConnectionView.js";
 import { SequencesView } from "./views/SequencesView.js";
@@ -217,6 +218,9 @@ function MainLayout({ children }: { children: React.ReactNode }) {
           <Link href="/settings/stages">
             <span>🏷️</span> Stages
           </Link>
+          <Link href="/sources">
+            <span>📈</span> Lead Sources
+          </Link>
           <Link href="/settings/replies">
             <span>💬</span> Quick Replies
           </Link>
@@ -345,6 +349,10 @@ function RouteSwitch() {
 
   if (path === "/settings") {
     return <SettingsView />;
+  }
+
+  if (path === "/sources") {
+    return <SourcesView />;
   }
 
   return <NotFound />;

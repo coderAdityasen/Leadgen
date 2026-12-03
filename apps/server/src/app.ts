@@ -29,6 +29,8 @@ import { performDbBackup } from "./backup.js";
 import { healthRoute } from "./routes/health.js";
 import { sessionRoutes } from "./routes/session.js";
 import { leadsRoutes } from "./routes/leads.js";
+import { bulkRoutes } from "./routes/bulk.js";
+import { sourcesRoutes } from "./routes/sources.js";
 import { policyRoutes } from "./routes/policy.js";
 import { extensionOutboundRoutes } from "./routes/extensionOutbound.js";
 import { outboundRoutes } from "./routes/outbound.js";
@@ -169,6 +171,8 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   await app.register(healthRoute, { prefix: "/api/v1" });
   await app.register(sessionRoutes, { prefix: "/api/v1" });
   await app.register(leadsRoutes, { prefix: "/api/v1" });
+  await app.register(bulkRoutes, { prefix: "/api/v1" });
+  await app.register(sourcesRoutes, { prefix: "/api/v1" });
   await app.register(policyRoutes, { prefix: "/api/v1" });
   await app.register(extensionOutboundRoutes, { prefix: "/api/v1" });
   await app.register(outboundRoutes, { prefix: "/api/v1" });

@@ -11,6 +11,10 @@ interface PolicyData {
   minSameLeadGapSeconds: number;
   aiHourlyCap: number;
   maxCatchupAgeSeconds: number;
+  optOutKeywords: string[];
+  optInKeywords: string[];
+  stopSequenceOnReply: boolean;
+  defaultInboundSource?: string | null;
   sendingKillSwitch: boolean;
   aiKillSwitch: boolean;
 }
@@ -40,6 +44,13 @@ export function SettingsView() {
       setLoading(false);
     }
   };
+
+  const [sourceNames, setSourceNames] = useState<string[]>([]);
+  useEffect(() => {
+    apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")
+      .then((r) => setSourceNames(r.items.map((i) => i.name)))
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     loadPolicy();
@@ -247,6 +258,68 @@ export function SettingsView() {
               />
             </div>
           </div>
+        </div>
+
+        {/* Opt-out & reply handling (grok/bug-fixing Phase 1) */}
+        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-4">
+          <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Opt-out &amp; Replies</h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            When a customer's whole message is one of these words (case, punctuation and emoji ignored), the lead is
+            marked Do Not Message, its sequence stops and every queued message to it is cancelled.
+          </p>
+          <label className="block text-sm">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">Opt-out keywords (comma separated)</span>
+            <input
+              type="text"
+              defaultValue={policy.optOutKeywords.join(", ")}
+              key={`optOutKeywords-${policy.optOutKeywords.join(",")}`}
+              onBlur={(e) => setPolicy({ ...policy, optOutKeywords: e.target.value.split(",").map((k) => k.trim()).filter(Boolean) })}
+              className="input w-full"
+            />
+          </label>
+          <label className="block text-sm">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">Re-subscribe keywords (comma separated)</span>
+            <input
+              type="text"
+              defaultValue={policy.optInKeywords.join(", ")}
+              key={`optInKeywords-${policy.optInKeywords.join(",")}`}
+              onBlur={(e) => setPolicy({ ...policy, optInKeywords: e.target.value.split(",").map((k) => k.trim()).filter(Boolean) })}
+              className="input w-full"
+            />
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Only undoes an opt-out the customer made with a keyword, never one set by your team.
+            </span>
+          </label>
+          <label className="flex items-start gap-3 cursor-pointer text-sm">
+            <input
+              type="checkbox"
+              checked={policy.stopSequenceOnReply}
+              onChange={(e) => setPolicy({ ...policy, stopSequenceOnReply: e.target.checked })}
+              className="w-4 h-4 rounded mt-0.5"
+            />
+            <span>
+              <span className="font-bold block">Stop the sequence when the customer replies</span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                A human should answer a reply; the drip will not keep sending over the conversation.
+              </span>
+            </span>
+          </label>
+          <label className="block text-sm">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">Source for leads LeadDesk creates from WhatsApp</span>
+            <select
+              className="crm-ctl"
+              value={policy.defaultInboundSource ?? ""}
+              onChange={(e) => setPolicy({ ...policy, defaultInboundSource: e.target.value || null })}
+            >
+              <option value="">Not set</option>
+              {sourceNames.map((n) => (
+                <option key={n} value={n}>
+                  {n}
+                </option>
+              ))}
+            </select>
+            <span className="text-xs text-slate-500 dark:text-slate-400">Edit the list under Lead Sources.</span>
+          </label>
         </div>
 
         {/* Emergency Kill Switches Card */}

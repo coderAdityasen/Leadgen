@@ -9,6 +9,10 @@ import {
   type OpenChatResult,
   type ChatSummary,
   type ChatFilterResult,
+  inboundGate,
+  InboundBuffer,
+  BACKFILL_MAX_CHATS,
+  BACKFILL_MESSAGES_PER_CHAT,
 } from "@leaddesk/shared";
 
 if (location.origin === "https://web.whatsapp.com") {
@@ -169,13 +173,10 @@ async function initBridge(port: MessagePort) {
     if (chatKind !== "direct") return null;
 
     const waTimestampMs = typeof msg.timestamp === "number" ? msg.timestamp * 1000 : Date.now();
-    const now = Date.now();
-    if (now - waTimestampMs > 120_000) return null;
-
-    // Bridge ready for >= 15s and not SYNCING
-    if (now - readyTimestamp < 15_000) return null;
-    const streamMode = getStreamMode();
-    if (streamMode === "SYNCING") return null;
+    // Timing (warm-up, SYNCING, age) is decided by inboundGate() in the caller, which buffers
+    // instead of dropping. Messages older than the bridge window are skipped before the
+    // (slower) contact lookups below.
+    if (inboundGate({ nowMs: Date.now(), waTimestampMs, readyAtMs: 0, streamMode: null }) === "drop") return null;
 
     const rawBody = typeof msg.body === "string" ? msg.body : typeof msg.caption === "string" ? msg.caption : "";
     const body = rawBody.trim();
@@ -211,8 +212,97 @@ async function initBridge(port: MessagePort) {
       body,
       waTimestampMs,
       chatKind,
+      contactName: readContactName(msg, fromMe),
     };
   }
+
+  /** The other party's WhatsApp name: saved contact name, then push name (never ours). */
+  function readContactName(msg: any, fromMe: boolean): string | null {
+    try {
+      const contact = msg.chat?.contact ?? null;
+      return (
+        textOrNull(contact?.name) ||
+        textOrNull(contact?.pushname) ||
+        (fromMe ? null : textOrNull(msg.notifyName) || textOrNull(msg.sender?.pushname)) ||
+        textOrNull(contact?.verifiedName) ||
+        null
+      );
+    } catch {
+      return null;
+    }
+  }
+
+  // Messages seen while warming up / SYNCING wait here instead of being dropped.
+  const held = new InboundBuffer<InboundObserved>();
+  const postInbound = (observed: InboundObserved) => {
+    try {
+      port.postMessage({ source: "leaddesk-page", version: 1, type: "leaddesk.bridge.inbound", payload: observed });
+    } catch {
+      // port closed
+    }
+  };
+  const gateNow = (observed: InboundObserved) =>
+    inboundGate({ nowMs: Date.now(), waTimestampMs: observed.waTimestampMs, readyAtMs: readyTimestamp, streamMode: getStreamMode() });
+  const flushHeld = () => {
+    if (held.size === 0) return;
+    if (inboundGate({ nowMs: Date.now(), waTimestampMs: Date.now(), readyAtMs: readyTimestamp, streamMode: getStreamMode() }) !== "emit") return;
+    for (const observed of held.drain()) {
+      if (gateNow(observed) === "drop") continue;
+      postInbound({ ...observed, backfill: true });
+    }
+  };
+  setInterval(flushHeld, 2_000);
+
+  /**
+   * After warm-up, re-read recent messages of unread chats so anything that arrived while
+   * WhatsApp Web was closed reaches LeadDesk. The server de-duplicates by message id.
+   */
+  let backfillRunning = false;
+  async function backfillUnread() {
+    if (backfillRunning) return;
+    if (typeof WPP.chat?.list !== "function" || typeof WPP.chat?.getMessages !== "function") return;
+    backfillRunning = true;
+    try {
+      const chats: any[] = (await withTimeout(
+        Promise.resolve().then(() => WPP.chat.list({ onlyWithUnreadMessage: true })),
+        10_000,
+        [] as any[]
+      )) || [];
+      for (const chat of chats.slice(0, BACKFILL_MAX_CHATS)) {
+        const chatId = serializedWid(chat?.id);
+        if (!chatId || classifyChatKind(chatId) !== "direct") continue;
+        const msgs: any[] = (await withTimeout(
+          Promise.resolve().then(() => WPP.chat.getMessages(chatId, { count: BACKFILL_MESSAGES_PER_CHAT })),
+          10_000,
+          [] as any[]
+        )) || [];
+        for (const m of msgs) {
+          let observed: InboundObserved | null = null;
+          try {
+            observed = await toInboundObserved(m);
+          } catch {
+            observed = null;
+          }
+          if (observed && gateNow(observed) !== "drop") postInbound({ ...observed, backfill: true });
+        }
+      }
+    } catch (e) {
+      console.warn("[Lead Desk Bridge] Unread backfill failed", e);
+    } finally {
+      backfillRunning = false;
+    }
+  }
+  setTimeout(() => {
+    flushHeld();
+    void backfillUnread();
+  }, 15_500);
+  let lastStreamMode = getStreamMode();
+  setInterval(() => {
+    const mode = getStreamMode();
+    // Coming back from SYNCING / offline: catch up once.
+    if (mode === "MAIN" && lastStreamMode !== "MAIN" && Date.now() - readyTimestamp > 15_000) void backfillUnread();
+    lastStreamMode = mode;
+  }, 5_000);
 
   const onNewMessage = async (msg: any) => {
     // Cheap "something changed" ping so the overlay's stage list refreshes previews/unread.
@@ -228,12 +318,13 @@ async function initBridge(port: MessagePort) {
       console.warn("[Lead Desk Bridge] Inbound mapping failed", e);
     }
     if (!observed) return;
-    port.postMessage({
-      source: "leaddesk-page",
-      version: 1,
-      type: "leaddesk.bridge.inbound",
-      payload: observed,
-    });
+    const decision = gateNow(observed);
+    if (decision === "drop") return;
+    if (decision === "buffer") {
+      held.add(observed);
+      return;
+    }
+    postInbound(observed);
   };
   try {
     if (typeof WPP.on === "function") {

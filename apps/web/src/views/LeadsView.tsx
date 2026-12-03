@@ -19,6 +19,7 @@ import { StagePipeline } from "../components/StagePipeline.js";
 import { LeadBoardTable } from "../components/LeadBoardTable.js";
 import { LeadMobileCard } from "../components/LeadCells.js";
 import { AddLeadModal } from "../components/AddLeadModal.js";
+import { ImportLeadsModal } from "../components/ImportLeadsModal.js";
 import { FilterPopover, DEFAULT_FILTERS, activeFilterCount, type BoardFilters, type TriState } from "../components/FilterPopover.js";
 import { ToastStack, useToasts } from "../components/Toast.js";
 import { IconChevronDown, IconPlus, IconRows, IconSearch, IconTable, IconX } from "../components/icons.js";
@@ -34,8 +35,34 @@ function readViewMode(): ViewMode {
   }
 }
 
-function matchTri(state: TriState, value: boolean) {
-  return state === "any" || (state === "yes") === value;
+/** Board filters as query params; the server filters and counts (was: in the browser on 500 leads). */
+function filterParams(filters: BoardFilters, q: string): URLSearchParams {
+  const params = new URLSearchParams();
+  if (q) params.set("q", q);
+  if (filters.includeArchived) params.set("includeArchived", "true");
+  const tri: [string, TriState][] = [
+    ["ai", filters.ai],
+    ["auto", filters.auto],
+    ["inSequence", filters.inSequence],
+    ["doNotMessage", filters.doNotMessage],
+  ];
+  for (const [k, v] of tri) if (v !== "any") params.set(k, v);
+  if (filters.source) params.set("source", filters.source);
+  if (filters.tag) params.set("tag", filters.tag);
+  return params;
+}
+
+function filterBody(filters: BoardFilters, q: string, stageId: string | null) {
+  const body: Record<string, unknown> = { includeArchived: filters.includeArchived };
+  if (q) body["q"] = q;
+  if (stageId) body["stageId"] = stageId;
+  if (filters.ai !== "any") body["ai"] = filters.ai;
+  if (filters.auto !== "any") body["auto"] = filters.auto;
+  if (filters.inSequence !== "any") body["inSequence"] = filters.inSequence;
+  if (filters.doNotMessage !== "any") body["doNotMessage"] = filters.doNotMessage;
+  if (filters.source) body["source"] = filters.source;
+  if (filters.tag) body["tag"] = filters.tag;
+  return body;
 }
 
 /* ---------- Small pieces ---------- */
@@ -98,12 +125,23 @@ export function LeadsView() {
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [filters, setFilters] = useState<BoardFilters>(DEFAULT_FILTERS);
+  const [sourceNames, setSourceNames] = useState<string[]>([]);
+  useEffect(() => {
+    apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")
+      .then((r) => setSourceNames(r.items.map((i) => i.name)))
+      .catch(() => {});
+  }, []);
   // Accordion: every stage group is always listed; exactly one (or none) is open at a time.
   const [openStageId, setOpenStageId] = useState<string | null>(null);
   const openInitialized = useRef(false);
   const [view, setView] = useState<ViewMode>(readViewMode);
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [bulkBusy, setBulkBusy] = useState(false);
+  // "Select all N matching" (Gmail style): bulk actions go to the server as a filter.
+  // stageId null = every stage (table view).
+  const [allMatching, setAllMatching] = useState<{ stageId: string | null } | null>(null);
+  const [loadingMore, setLoadingMore] = useState<string | null>(null);
+  const [showImport, setShowImport] = useState(false);
   const [showAdd, setShowAdd] = useState(() => new URLSearchParams(window.location.search).get("new") === "1");
 
   const requestSeq = useRef(0);
@@ -135,10 +173,7 @@ export function LeadsView() {
       if (!silent) setLoading(true);
       setLoadError(null);
       try {
-        const params = new URLSearchParams();
-        if (debouncedSearch) params.set("q", debouncedSearch);
-        if (filters.includeArchived) params.set("includeArchived", "true");
-        const qs = params.toString();
+        const qs = filterParams(filters, debouncedSearch).toString();
         const res = await apiRequest<BoardResponse>(`/api/v1/leads/board${qs ? `?${qs}` : ""}`);
         if (seq !== requestSeq.current) return; // a newer request superseded this one
         setBoard(res);
@@ -154,8 +189,44 @@ export function LeadsView() {
         if (seq === requestSeq.current) setLoading(false);
       }
     },
-    [debouncedSearch, filters.includeArchived]
+    [debouncedSearch, filters]
   );
+
+  // Next page of one stage, appended to the board.
+  const loadMore = useCallback(
+    async (stageId: string) => {
+      const cursor = board?.nextCursors?.[stageId];
+      if (!cursor) return;
+      setLoadingMore(stageId);
+      try {
+        const params = filterParams(filters, debouncedSearch);
+        params.set("stageId", stageId);
+        params.set("cursor", cursor);
+        params.set("limit", "200");
+        const res = await apiRequest<BoardResponse>(`/api/v1/leads/board?${params.toString()}`);
+        setBoard((b) => {
+          if (!b) return b;
+          const have = new Set(b.items.map((i) => i.id));
+          return {
+            ...b,
+            stages: res.stages,
+            items: [...b.items, ...res.items.filter((i) => !have.has(i.id))],
+            nextCursors: { ...(b.nextCursors ?? {}), [stageId]: res.nextCursor ?? null },
+          };
+        });
+      } catch (err) {
+        toast("error", `Couldn't load more leads: ${errorText(err)}`);
+      } finally {
+        setLoadingMore(null);
+      }
+    },
+    [board, filters, debouncedSearch, toast]
+  );
+
+  // Changing the search or filters drops a "select all matching" selection.
+  useEffect(() => {
+    setAllMatching(null);
+  }, [debouncedSearch, filters]);
 
   useEffect(() => {
     void loadBoard();
@@ -186,27 +257,15 @@ export function LeadsView() {
 
   const narrowed = debouncedSearch !== "" || activeFilterCount(filters) > 0;
 
-  const filteredItems = useMemo(
-    () =>
-      (board?.items ?? []).filter(
-        (l) =>
-          matchTri(filters.ai, l.aiEnabled) &&
-          matchTri(filters.auto, !l.automationPaused) &&
-          matchTri(filters.inSequence, l.enrollment !== null) &&
-          matchTri(filters.doNotMessage, l.doNotMessage)
-      ),
-    [board, filters]
-  );
+  // The server already applied search and filters.
+  const filteredItems = useMemo(() => board?.items ?? [], [board]);
 
   const counts = useMemo(() => {
     const c: Record<string, number> = {};
-    if (!narrowed) {
-      for (const s of stages) c[s.id] = s.count;
-    } else {
-      for (const l of filteredItems) c[l.stageId] = (c[l.stageId] ?? 0) + 1;
-    }
+    for (const s of stages) c[s.id] = narrowed ? s.matching ?? s.count : s.count;
     return c;
-  }, [narrowed, stages, filteredItems]);
+  }, [narrowed, stages]);
+  const totalMatching = useMemo(() => stages.reduce((n, s) => n + (narrowed ? s.matching ?? s.count : s.count), 0), [narrowed, stages]);
 
   const visibleItems = useMemo(
     () => filteredItems,
@@ -261,7 +320,7 @@ export function LeadsView() {
       patch: async (lead: LeadCard, changes: LeadPatch) => {
         const rollback: Partial<LeadCard> = {};
         for (const k of Object.keys(changes) as (keyof LeadPatch)[]) {
-          (rollback as Record<string, unknown>)[k] = lead[k];
+          (rollback as Record<string, unknown>)[k] = (lead as unknown as Record<string, unknown>)[k];
         }
         if (changes.stageId) rollback.stageName = lead.stageName;
         updateItem(lead.id, (x) => ({
@@ -331,6 +390,7 @@ export function LeadsView() {
   );
 
   const toggleSelected = useCallback((id: string) => {
+    setAllMatching(null);
     setSelected((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -340,6 +400,7 @@ export function LeadsView() {
   }, []);
 
   const setMany = useCallback((ids: string[], on: boolean) => {
+    if (!on) setAllMatching(null);
     setSelected((prev) => {
       const next = new Set(prev);
       for (const id of ids) {
@@ -357,31 +418,70 @@ export function LeadsView() {
 
   /* ----- Bulk actions ----- */
 
-  const runBulk = async (label: string, fn: (id: string) => Promise<unknown>) => {
-    const ids = [...selected];
-    if (ids.length === 0) return;
+  type BulkResult = { matched: number; changed: number; skippedCount: number; skipped: { id: string; reason: string }[] };
+  const selectedCount = allMatching
+    ? allMatching.stageId
+      ? counts[allMatching.stageId] ?? 0
+      : totalMatching
+    : selected.size;
+
+  /** One server call for the whole selection (was: one PATCH per lead, all at once). */
+  const runBulk = async (label: string, payload: Record<string, unknown>) => {
+    if (selectedCount === 0) return;
     setBulkBusy(true);
-    const results = await Promise.allSettled(ids.map(fn));
-    const failed = results.filter((r) => r.status === "rejected");
-    setBulkBusy(false);
-    if (failed.length) {
-      const first = (failed[0] as PromiseRejectedResult).reason;
-      toast("error", `${label}: ${failed.length} of ${ids.length} failed — ${errorText(first)}`);
-    } else {
-      toast("success", `${label}: ${ids.length} lead${ids.length === 1 ? "" : "s"} updated.`);
+    try {
+      const target = allMatching
+        ? { filter: filterBody(filters, debouncedSearch, allMatching.stageId) }
+        : { ids: [...selected] };
+      const res = await apiRequest<BulkResult>("/api/v1/leads/bulk", {
+        method: "POST",
+        body: JSON.stringify({ ...target, ...payload }),
+      });
+      if (res.skippedCount > 0) {
+        toast("error", `${label}: ${res.changed} of ${res.matched} updated, ${res.skippedCount} skipped (${res.skipped[0]?.reason ?? "?"}).`);
+      } else {
+        toast("success", `${label}: ${res.changed} lead${res.changed === 1 ? "" : "s"} updated.`);
+      }
+    } catch (err) {
+      toast("error", `${label} failed: ${errorText(err)}`);
+    } finally {
+      setBulkBusy(false);
     }
     await loadBoard(true);
   };
 
-  const bulkPatch = (label: string, changes: LeadPatch) =>
-    runBulk(label, (id) => apiRequest(`/api/v1/leads/${id}`, { method: "PATCH", body: JSON.stringify(changes) }));
+  const bulkPatch = (label: string, changes: LeadPatch) => runBulk(label, { action: "patch", patch: changes });
 
   const bulkArchive = async () => {
-    const n = selected.size;
+    const n = selectedCount;
     if (!window.confirm(`Archive ${n} lead${n === 1 ? "" : "s"}? Their pending messages and sequences will be cancelled.`)) return;
-    await runBulk("Archive", (id) => apiRequest(`/api/v1/leads/${id}/archive`, { method: "POST" }));
+    await runBulk("Archive", { action: "archive" });
     setSelected(new Set());
+    setAllMatching(null);
   };
+
+  const bulkEnroll = async (sequenceId: string) => {
+    const seq = sequences.find((x) => x.id === sequenceId);
+    await runBulk(`Started "${seq?.name ?? "sequence"}"`, { action: "enroll", sequenceId });
+  };
+
+  // Offer "select all N matching" when every loaded lead of a stage (or of the table) is selected.
+  const selectAllOffer = useMemo(() => {
+    if (allMatching || selected.size === 0 || !board) return null;
+    const items = board.items;
+    if (view === "stages" && openStageId) {
+      const ids = items.filter((l) => l.stageId === openStageId).map((l) => l.id);
+      const total = counts[openStageId] ?? 0;
+      if (ids.length > 0 && ids.length === selected.size && ids.every((id) => selected.has(id)) && total > ids.length) {
+        return { stageId: openStageId as string | null, total, name: stageName(openStageId) };
+      }
+    }
+    if (view === "table" && items.length === selected.size && totalMatching > items.length) {
+      return { stageId: null, total: totalMatching, name: "all stages" };
+    }
+    return null;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allMatching, selected, board, view, openStageId, counts, totalMatching]);
 
   const clearAllFilters = () => {
     setSearch("");
@@ -389,7 +489,7 @@ export function LeadsView() {
     setFilters(DEFAULT_FILTERS);
   };
 
-  const totalLeads = board?.items.length ?? 0;
+  const totalLeads = narrowed ? totalMatching : stages.reduce((n, s) => n + s.count, 0);
   const firstLoad = loading && !board;
 
   /* ----- Render ----- */
@@ -458,6 +558,9 @@ export function LeadsView() {
             </div>
             <FilterPopover value={filters} onChange={setFilters} />
           </div>
+          <button type="button" className="btn btn-secondary btn-sm shrink-0" onClick={() => setShowImport(true)}>
+            Import CSV
+          </button>
           <button type="button" className="btn btn-primary btn-sm shrink-0" onClick={() => setShowAdd(true)}>
             <IconPlus size={16} />
             Add New Lead
@@ -478,7 +581,7 @@ export function LeadsView() {
         {narrowed && !firstLoad && (
           <div className="flex flex-wrap items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
             <span>
-              Showing <strong className="text-slate-900 dark:text-white">{visibleItems.length}</strong> of {totalLeads} lead{totalLeads === 1 ? "" : "s"}
+              <strong className="text-slate-900 dark:text-white">{totalMatching}</strong> lead{totalMatching === 1 ? "" : "s"} match
             </span>
             <button type="button" className="font-semibold text-indigo-600 hover:underline dark:text-indigo-400" onClick={clearAllFilters}>
               Clear all
@@ -496,9 +599,10 @@ export function LeadsView() {
           </div>
         )}
 
-        {board?.truncated && (
+        {board?.truncated && view === "table" && (
           <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-300">
-            Showing the newest {board.items.length} leads. Use search to find older ones.
+            Showing the newest {board.items.length} of {totalLeads} leads (the first page of each stage). Open a stage in the
+            Stages view and use “Load more”, or select all to act on every matching lead.
           </div>
         )}
 
@@ -549,7 +653,7 @@ export function LeadsView() {
                     >
                       <span className="flex items-center gap-2 text-[15px] font-bold">
                         <span className={`h-2.5 w-2.5 rounded-full ${color.dot}`} aria-hidden />
-                        {stage.name} <span className="font-semibold opacity-70">({leads.length})</span>
+                        {stage.name} <span className="font-semibold opacity-70">({counts[stage.id] ?? leads.length})</span>
                       </span>
                       <span className={`transition-transform ${isCollapsed ? "" : "rotate-180"}`}>
                         <IconChevronDown size={18} />
@@ -570,6 +674,21 @@ export function LeadsView() {
                         </div>
                       ) : (
                         <LeadBoardTable leads={leads} mode="stage" />
+                      )}
+                      {board?.nextCursors?.[stage.id] && (
+                        <div className="flex items-center justify-center gap-3 border-t border-slate-100 p-3 text-sm dark:border-slate-800">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Showing {leads.length} of {counts[stage.id] ?? leads.length}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-xs"
+                            disabled={loadingMore === stage.id}
+                            onClick={() => void loadMore(stage.id)}
+                          >
+                            {loadingMore === stage.id ? "Loading…" : "Load more"}
+                          </button>
+                        </div>
                       )}
                     </div>
                   )}
@@ -616,10 +735,71 @@ export function LeadsView() {
       </div>
 
       {/* Bulk action bar */}
-      {selected.size > 0 && (
+      {selectedCount > 0 && (selected.size > 0 || allMatching) && (
         <div className="fixed inset-x-3 bottom-4 z-40 mx-auto max-w-3xl lg:left-[296px] lg:right-6 animate-slide-up" role="region" aria-label="Bulk actions">
           <div className="flex flex-wrap items-center gap-2 rounded-2xl border border-slate-200 bg-white/95 px-4 py-3 shadow-xl backdrop-blur dark:border-slate-700 dark:bg-slate-900/95">
-            <span className="mr-1 text-sm font-bold text-slate-900 dark:text-white">{selected.size} selected</span>
+            <span className="mr-1 text-sm font-bold text-slate-900 dark:text-white">
+              {selectedCount} selected{allMatching ? ` (all matching in ${allMatching.stageId ? stageName(allMatching.stageId) : "all stages"})` : ""}
+            </span>
+            {selectAllOffer && (
+              <button
+                type="button"
+                className="text-sm font-semibold text-indigo-600 hover:underline dark:text-indigo-400"
+                onClick={() => setAllMatching({ stageId: selectAllOffer.stageId })}
+              >
+                Select all {selectAllOffer.total} in {selectAllOffer.name}
+              </button>
+            )}
+            {sequences.length > 0 && (
+              <select
+                className="crm-ctl !w-auto"
+                value=""
+                disabled={bulkBusy}
+                aria-label="Start a sequence for the selected leads"
+                onChange={(e) => {
+                  if (e.target.value) void bulkEnroll(e.target.value);
+                }}
+              >
+                <option value="">Start sequence…</option>
+                {sequences.filter((q) => q.enabled).map((q) => (
+                  <option key={q.id} value={q.id}>
+                    {q.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {sourceNames.length > 0 && (
+              <select
+                className="crm-ctl !w-auto"
+                value=""
+                disabled={bulkBusy}
+                aria-label="Set source for the selected leads"
+                onChange={(e) => {
+                  const v = e.target.value;
+                  if (v) void bulkPatch(v === "__none__" ? "Source cleared" : `Source set to ${v}`, { source: v === "__none__" ? null : v });
+                }}
+              >
+                <option value="">Set source…</option>
+                {sourceNames.map((n) => (
+                  <option key={n} value={n}>
+                    {n}
+                  </option>
+                ))}
+                <option value="__none__">Clear source</option>
+              </select>
+            )}
+            <button
+              type="button"
+              className="btn btn-secondary btn-xs"
+              disabled={bulkBusy}
+              onClick={() => {
+                const t = window.prompt("Tag to add (comma-separate several):", "");
+                const tags = (t ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+                if (tags.length) void bulkPatch(`Tagged ${tags.join(", ")}`, { addTags: tags });
+              }}
+            >
+              Add tag
+            </button>
             <select
               className="crm-ctl !w-auto"
               value=""
@@ -649,7 +829,10 @@ export function LeadsView() {
             <button
               type="button"
               className="ml-auto text-sm font-semibold text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200"
-              onClick={() => setSelected(new Set())}
+              onClick={() => {
+                setSelected(new Set());
+                setAllMatching(null);
+              }}
             >
               Clear selection
             </button>
@@ -665,6 +848,19 @@ export function LeadsView() {
           onCreated={(lead) => {
             setShowAdd(false);
             toast("success", `${lead.displayName} added.`);
+            void loadBoard(true);
+          }}
+        />
+      )}
+
+      {showImport && (
+        <ImportLeadsModal
+          stages={stages}
+          defaultStageId={openStageId}
+          onClose={() => setShowImport(false)}
+          onImported={(n) => {
+            setShowImport(false);
+            toast("success", `${n} lead${n === 1 ? "" : "s"} imported.`);
             void loadBoard(true);
           }}
         />

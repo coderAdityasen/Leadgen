@@ -7,6 +7,7 @@ export type IdPrefix =
   | "dev"
   | "stg"
   | "led"
+  | "src"
   | "phn"
   | "seq"
   | "stp"
