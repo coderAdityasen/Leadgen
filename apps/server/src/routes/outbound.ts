@@ -7,6 +7,7 @@ import {
   type DeskPolicy,
 } from "../policy.js";
 import type { OutboundQueueRow } from "../queue.js";
+import { invalidTemplateToken, renderTemplate, type NameSource } from "../template.js";
 
 const MAX_BODY_CHARS = 4096;
 
@@ -14,6 +15,8 @@ const MAX_BODY_CHARS = 4096;
 function invalidBody(value: unknown): string | null {
   if (typeof value !== "string" || !value.trim()) return "body is required.";
   if (value.trim().length > MAX_BODY_CHARS) return `body must be at most ${MAX_BODY_CHARS} characters.`;
+  const token = invalidTemplateToken(value);
+  if (token) return `Unknown placeholder ${token}. Use {{display_name}} or {{first_name}}.`;
   return null;
 }
 
@@ -73,7 +76,7 @@ export const outboundRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const lead = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as
-      | { id: string; do_not_message: number; archived_at: number | null }
+      | ({ id: string; do_not_message: number; archived_at: number | null } & NameSource)
       | undefined;
 
     if (!lead || lead.archived_at) {
@@ -137,7 +140,7 @@ export const outboundRoutes: FastifyPluginAsync = async (app) => {
       primaryPhone.e164,
       toJid,
       needsResolve,
-      body.body.trim(),
+      renderTemplate(body.body.trim(), lead, policy.name_fallback).slice(0, MAX_BODY_CHARS),
       now,
       now,
       idempotencyKey,
@@ -208,7 +211,7 @@ export const outboundRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const lead = await db.prepare("SELECT * FROM lead WHERE id = ?").get(body.leadId) as
-      | { id: string; do_not_message: number; archived_at: number | null }
+      | ({ id: string; do_not_message: number; archived_at: number | null } & NameSource)
       | undefined;
 
     if (!lead || lead.archived_at) {
@@ -244,7 +247,8 @@ export const outboundRoutes: FastifyPluginAsync = async (app) => {
       effectiveDueAt = nextOpenMinute(dueAtMs, policy, tz);
     }
 
-    const messageBody = body.body.trim();
+    // Tokens are filled now, so the scheduled list shows exactly what the customer will get.
+    const messageBody = renderTemplate(body.body.trim(), lead, policy.name_fallback).slice(0, MAX_BODY_CHARS);
     const leadId = body.leadId;
     const schId = generateUlid("sch");
     const outboundId = generateUlid("out");

@@ -165,9 +165,13 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
         contactPhoneUser = recipientWid.replace(/@.*$/, "");
       }
     } else {
-      contactLid = senderLid || (body.chatJid.endsWith("@lid") ? body.chatJid : null);
+      // A sender id ending in @lid is a hidden-number id, never a phone (N6): its digits must
+      // not become an E.164.
+      const senderIsLid = Boolean(senderJid && senderJid.endsWith("@lid"));
+      const senderPhoneJid = senderJid && !senderIsLid ? senderJid : null;
+      contactLid = senderLid || (senderIsLid ? senderJid : null) || (body.chatJid.endsWith("@lid") ? body.chatJid : null);
       contactJid =
-        senderJid ||
+        senderPhoneJid ||
         (body.chatJid.endsWith("@c.us") || body.chatJid.endsWith("@s.whatsapp.net")
           ? body.chatJid
           : null);

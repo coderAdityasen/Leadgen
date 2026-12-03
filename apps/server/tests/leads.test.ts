@@ -199,7 +199,7 @@ describe("Leads, phones, stages, and quick replies (PR 4)", () => {
         method: "POST",
         url: "/api/v1/quick-replies",
         headers: { cookie: cookieHeader, "x-leaddesk-client": "web" },
-        payload: { title: "Bad", body: "Hi {{first_name}}" },
+        payload: { title: "Bad", body: "Hi {{city}}" },
       });
       expect(invalidRes.statusCode).toBe(400);
       expect(invalidRes.json().error.code).toBe("validation");

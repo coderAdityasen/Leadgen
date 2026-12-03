@@ -15,6 +15,7 @@ interface PolicyData {
   optInKeywords: string[];
   stopSequenceOnReply: boolean;
   defaultInboundSource?: string | null;
+  nameFallback?: string;
   sendingKillSwitch: boolean;
   aiKillSwitch: boolean;
 }
@@ -319,6 +320,21 @@ export function SettingsView() {
               ))}
             </select>
             <span className="text-xs text-slate-500 dark:text-slate-400">Edit the list under Lead Sources.</span>
+          </label>
+          <label className="block text-sm">
+            <span className="font-semibold text-slate-700 dark:text-slate-300 block mb-1">Greeting for leads without a name</span>
+            <input
+              type="text"
+              maxLength={40}
+              value={policy.nameFallback ?? "there"}
+              onChange={(e) => setPolicy({ ...policy, nameFallback: e.target.value })}
+              className="input w-full"
+              aria-label="Greeting for leads without a name"
+            />
+            <span className="text-xs text-slate-500 dark:text-slate-400">
+              Used for {"{{display_name}}"} / {"{{first_name}}"} when a lead is still named after its phone number or is a
+              hidden-number contact, e.g. &quot;Hi there&quot; instead of &quot;Hi +91 98…&quot;.
+            </span>
           </label>
         </div>
 

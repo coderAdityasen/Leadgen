@@ -8,10 +8,10 @@ import {
   type DeskPolicy,
 } from "../policy.js";
 
+import { invalidTemplateToken, renderTemplate, type NameSource } from "../template.js";
+
 function validatePlaceholder(body: string): boolean {
-  // Check for any {{ not followed by display_name}}
-  const invalid = /\{\{(?!display_name\}\})/g.test(body);
-  return !invalid;
+  return invalidTemplateToken(body) === null;
 }
 
 export const sequencesRoutes: FastifyPluginAsync = async (app) => {
@@ -241,7 +241,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       }
       if (!validatePlaceholder(step.body)) {
         return reply.code(400).send({
-          error: { code: "validation", message: `Step ${i}: only {{display_name}} placeholder is allowed.`, details: {} },
+          error: { code: "validation", message: `Step ${i}: only {{display_name}} and {{first_name}} placeholders are allowed.`, details: {} },
         });
       }
     }
@@ -394,12 +394,12 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
 };
 
 /**
- * Fill the {{display_name}} placeholder. A replacer function is used so `$&`, `$'` etc. in a
- * lead's name are inserted literally instead of being treated as replacement patterns.
+ * Fill {{display_name}} / {{first_name}} (see ../template.ts). `lead` may be a plain name (old
+ * callers) or the lead row, so leads still named after their phone get the fallback word.
  */
-export function renderStepBody(template: string, displayName: string | null | undefined): string {
-  const name = displayName ?? "";
-  return template.replace(/\{\{display_name\}\}/g, () => name);
+export function renderStepBody(template: string, lead: string | NameSource | null | undefined, fallback?: string | null): string {
+  const source: NameSource = typeof lead === "object" && lead !== null ? lead : { display_name: lead ?? "", name_is_placeholder: 0 };
+  return renderTemplate(template, source, fallback);
 }
 
 export interface RouteResult {
@@ -490,7 +490,7 @@ export async function enrollLeadInSequence(
     dueAt = nextOpenMinute(earliestDueAt, policy, tz);
   }
 
-  const concreteBody = renderStepBody(step0.body, lead.display_name);
+  const concreteBody = renderStepBody(step0.body, lead, policy.name_fallback);
   const enrollmentId = generateUlid("enr");
   const outboundId = generateUlid("out");
   const toJid = primaryPhone.wa_lid || primaryPhone.wa_jid || null;

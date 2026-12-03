@@ -722,12 +722,19 @@ export function SequencesView() {
                               >
                                 + {"{{display_name}}"}
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => handleInsertVariable(idx, "first_name")}
+                                className="px-2.5 py-0.5 rounded-md text-xs font-mono bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900 transition-colors"
+                              >
+                                + {"{{first_name}}"}
+                              </button>
                             </div>
                           </div>
                           <textarea
                             rows={4}
                             value={step.body}
-                            placeholder="Type WhatsApp message here. Use {{display_name}} for lead name."
+                            placeholder="Type WhatsApp message here. Use {{display_name}} or {{first_name}} for the lead name."
                             onChange={(e) => handleStepChange(idx, { body: e.target.value })}
                             className="w-full p-3.5 border rounded-xl text-sm font-mono outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white leading-relaxed"
                           />

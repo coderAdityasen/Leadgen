@@ -4,15 +4,11 @@ import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
 import { checkContactFields, checkSourceFields, getBoard, parseBoardFilter, updateLead } from "../crm.js";
 import { tagsFor } from "../leadSource.js";
+import { invalidTemplateToken } from "../template.js";
 
 function validatePlaceholder(body: string): void {
-  const matches = body.match(/\{\{([^}]+)\}\}/g);
-  if (matches) {
-    for (const match of matches) {
-      if (match !== "{{display_name}}") {
-        throw Object.assign(new Error("Only {{display_name}} placeholder is allowed."), { code: "validation" });
-      }
-    }
+  if (invalidTemplateToken(body) !== null) {
+    throw Object.assign(new Error("Only {{display_name}} and {{first_name}} placeholders are allowed."), { code: "validation" });
   }
 }
 
@@ -345,12 +341,13 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       await db.prepare("UPDATE lead SET archived_at = ?, updated_at = ? WHERE id = ?").run(now, now, leadId);
       await db.prepare(`
         UPDATE outbound_queue
-        SET status = 'cancelled'
+        SET status = 'cancelled', last_error = 'archived'
         WHERE lead_id = ? AND status IN ('queued', 'needs_approval')
       `).run(leadId);
+      // Same reason as bulk archive, so the sequence history says why it stopped.
       await db.prepare(`
         UPDATE sequence_enrollment
-        SET status = 'cancelled', stopped_at = ?
+        SET status = 'cancelled', stopped_at = ?, stop_reason = 'archived'
         WHERE lead_id = ? AND status = 'active'
       `).run(now, leadId);
     });
