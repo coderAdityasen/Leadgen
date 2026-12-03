@@ -210,6 +210,24 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
             WHERE id = ? AND NOT EXISTS (SELECT 1 FROM phone_identity WHERE e164 = ? OR e164 = ?)
           `).run(e164, matchedPhone.id, e164, contactPhoneUser);
         }
+        // N3: the same person is already on the board as another lead (their phone / jid row
+        // belongs to a different lead). Flag it so the team can merge; never auto-merge.
+        if ((contactPhoneUser && !matchedPhone.e164) || (contactJid && !matchedPhone.wa_jid)) {
+          const owner = await db.prepare(`
+            SELECT p.lead_id FROM phone_identity p JOIN lead l ON l.id = p.lead_id
+            WHERE p.lead_id != ? AND l.merged_into IS NULL AND (p.e164 = ? OR p.e164 = ? OR p.wa_jid = ?)
+            LIMIT 1
+          `).get(
+            matchedPhone.lead_id,
+            contactPhoneUser ? `+${contactPhoneUser}` : null,
+            contactPhoneUser,
+            contactJid
+          ) as { lead_id: string } | undefined;
+          if (owner) {
+            await db.prepare("UPDATE lead SET possible_duplicate_of = ? WHERE id = ? AND possible_duplicate_of IS NULL")
+              .run(owner.lead_id, matchedPhone.lead_id);
+          }
+        }
         // Fill a missing identity only when no other phone row already owns it; the unique
         // indexes would otherwise throw and every later message from this contact would 500.
         if (contactLid && !matchedPhone.wa_lid) {

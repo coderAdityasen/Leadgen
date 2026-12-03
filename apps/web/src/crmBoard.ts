@@ -30,6 +30,8 @@ export interface LeadCard {
   waContactName?: string | null;
   /** WhatsApp hides this contact's phone number (@lid only). */
   hiddenNumber?: boolean;
+  /** Another lead that looks like the same person (N3). */
+  possibleDuplicateOf?: string | null;
   source?: string | null;
   campaign?: string | null;
   tags?: string[];

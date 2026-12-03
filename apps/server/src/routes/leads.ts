@@ -5,6 +5,7 @@ import { parseAndNormalizePhone } from "../phone.js";
 import { checkContactFields, checkSourceFields, getBoard, parseBoardFilter, updateLead } from "../crm.js";
 import { tagsFor } from "../leadSource.js";
 import { invalidTemplateToken } from "../template.js";
+import { mergeLeads } from "../merge.js";
 
 function validatePlaceholder(body: string): void {
   if (invalidTemplateToken(body) !== null) {
@@ -33,6 +34,8 @@ interface LeadRow {
   wa_contact_name?: string | null;
   source?: string | null;
   campaign?: string | null;
+  possible_duplicate_of?: string | null;
+  merged_into?: string | null;
 }
 
 interface PhoneRow {
@@ -63,6 +66,8 @@ function formatLeadDetail(lead: LeadRow, phones: PhoneRow[], stageName?: string,
     source: lead.source ?? null,
     campaign: lead.campaign ?? null,
     tags,
+    possibleDuplicateOf: lead.possible_duplicate_of ?? null,
+    mergedInto: lead.merged_into ?? null,
     archivedAt: lead.archived_at ? new Date(lead.archived_at).toISOString() : null,
     phones: phones.map((p) => ({
       id: p.id,
@@ -294,6 +299,39 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(lead.stage_id) as { name: string } | undefined;
 
     return reply.code(200).send(formatLeadDetail(lead, phones, stage?.name, (await tagsFor(db, [lead.id])).get(lead.id) ?? []));
+  });
+
+  // POST /leads/:leadId/merge { otherLeadId }: move the other lead into this one (N3).
+  app.post("/leads/:leadId/merge", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const { leadId } = request.params as { leadId: string };
+    const body = (request.body ?? {}) as { otherLeadId?: unknown };
+    if (typeof body.otherLeadId !== "string" || !body.otherLeadId) {
+      return reply.code(400).send({ error: { code: "validation", message: "otherLeadId is required.", details: {} } });
+    }
+    const result = await mergeLeads(app.db, leadId, body.otherLeadId);
+    if (!result.ok) {
+      return reply.code(result.status).send({ error: { code: result.code, message: result.message, details: {} } });
+    }
+    const db = app.db;
+    const lead = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as LeadRow;
+    const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ? ORDER BY is_primary DESC, id ASC").all(leadId) as PhoneRow[];
+    const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(lead.stage_id) as { name: string } | undefined;
+    return reply.code(200).send({
+      merge: result,
+      lead: formatLeadDetail(lead, phones, stage?.name, (await tagsFor(db, [lead.id])).get(lead.id) ?? []),
+    });
+  });
+
+  // POST /leads/:leadId/dismiss-duplicate: "not the same person".
+  app.post("/leads/:leadId/dismiss-duplicate", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const { leadId } = request.params as { leadId: string };
+    const r = await app.db.prepare("UPDATE lead SET possible_duplicate_of = NULL, updated_at = ? WHERE id = ?").run(Date.now(), leadId);
+    if (!(r as { changes?: number }).changes) {
+      return reply.code(404).send({ error: { code: "not_found", message: "Lead not found.", details: {} } });
+    }
+    return reply.code(204).send();
   });
 
   // PATCH /leads/:leadId
