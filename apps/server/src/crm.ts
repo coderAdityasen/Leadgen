@@ -3,6 +3,7 @@
  * side-panel routes (extension device token).
  */
 import type { Db } from "./db.js";
+import { emitAutomationEvent, scheduleDrain, type Origin } from "./automation.js";
 import { generateUlid } from "@leaddesk/shared";
 import { parseAndNormalizePhone } from "./phone.js";
 import { addLeadTags, canonicalSource, normalizeTags, removeLeadTags, setLeadTags, tagsFor } from "./leadSource.js";
@@ -450,7 +451,16 @@ export function checkContactFields(email: unknown, company: unknown): Result<nul
  * Apply a partial update to a lead. Used by PATCH /leads/:id and the WhatsApp panel.
  * Moving stage stamps stage_changed_at; turning on do-not-message cancels pending sends.
  */
-export async function updateLead(db: Db, leadId: string, body: unknown): Promise<Result<null>> {
+/** Who changed the lead, for automation rules (stage_entered). */
+export interface UpdateLeadOptions {
+  /** false = change the stage without running automation rules (bulk "Move only"). */
+  runAutomations?: boolean;
+  origin?: Origin;
+  depth?: number;
+  causedByRuleId?: string | null;
+}
+
+export async function updateLead(db: Db, leadId: string, body: unknown, opts: UpdateLeadOptions = {}): Promise<Result<null>> {
   const lead = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as any;
   if (!lead) return fail(404, "not_found", "Lead not found.");
   const b = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
@@ -530,6 +540,16 @@ export async function updateLead(db: Db, leadId: string, body: unknown): Promise
       sf.campaign !== undefined ? sf.campaign : lead.campaign ?? null,
       leadId
     );
+    if (stageId !== lead.stage_id && opts.runAutomations !== false) {
+      await emitAutomationEvent(db, {
+        type: "stage_entered",
+        leadId,
+        stageId,
+        origin: opts.origin ?? "manual",
+        depth: opts.depth ?? 0,
+        causedByRuleId: opts.causedByRuleId ?? null,
+      }, now);
+    }
     if (sf.tags) await setLeadTags(db, leadId, sf.tags);
     if (sf.addTags) await addLeadTags(db, leadId, sf.addTags);
     if (sf.removeTags) await removeLeadTags(db, leadId, sf.removeTags);
@@ -657,8 +677,8 @@ export async function createLeadFromContact(
     await db.prepare(`
       INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused,
         do_not_message, archived_at, created_at, updated_at, email, company, stage_changed_at, name_is_placeholder,
-        source, campaign)
-      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+        source, campaign, created_via)
+      VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'extension')
     `).run(leadId, displayName, notes, stageId, now, now, email.value, company.value, now, namedByOperator ? 0 : 1,
       source, src.value.campaign ?? null);
     if (src.value.tags?.length) await setLeadTags(db, leadId, src.value.tags);
@@ -666,7 +686,9 @@ export async function createLeadFromContact(
       INSERT INTO phone_identity (id, lead_id, e164, wa_jid, wa_lid, is_primary, created_at)
       VALUES (?, ?, ?, ?, ?, 1, ?)
     `).run(generateUlid("phn"), leadId, e164, jid, lid, now);
+    await emitAutomationEvent(db, { type: "lead_created", leadId, origin: "extension" }, now);
   });
+  scheduleDrain(db);
   return { ok: true, value: leadId };
 }
 

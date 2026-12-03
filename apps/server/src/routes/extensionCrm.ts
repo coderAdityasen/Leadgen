@@ -18,6 +18,7 @@ import {
   type Result,
 } from "../crm.js";
 import { enrollLeadInSequence } from "./sequences.js";
+import { scheduleDrain } from "../automation.js";
 
 function sendFailure(reply: FastifyReply, result: Extract<Result<unknown>, { ok: false }>) {
   return reply.code(result.status).send({
@@ -59,7 +60,8 @@ export const extensionCrmRoutes: FastifyPluginAsync = async (app) => {
   app.patch("/extension/crm/leads/:leadId", async (request, reply) => {
     await requireExtensionDevice(request, reply);
     const { leadId } = request.params as { leadId: string };
-    const result = await updateLead(app.db, leadId, request.body);
+    const result = await updateLead(app.db, leadId, request.body, { origin: "extension" });
+    scheduleDrain(app.db);
     if (!result.ok) return sendFailure(reply, result);
     return reply.code(200).send({ lead: await getLeadCard(app.db, leadId) });
   });

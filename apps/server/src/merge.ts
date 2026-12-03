@@ -103,6 +103,10 @@ export async function mergeLeads(db: Db, keepId: string, otherId: string, now = 
       await db.prepare("UPDATE outbound_queue SET status = 'cancelled', last_error = 'merged' WHERE enrollment_id = ? AND status IN ('queued', 'needs_approval')").run(otherActive.id);
     }
     await db.prepare("UPDATE sequence_enrollment SET lead_id = ? WHERE lead_id = ?").run(keepId, otherId);
+    // Automation: "once per lead" must hold for the merged person; the merged lead's pending
+    // events are dropped (merge is never a new lead).
+    await db.prepare("UPDATE automation_run SET lead_id = ? WHERE lead_id = ?").run(keepId, otherId);
+    await db.prepare("DELETE FROM automation_event WHERE lead_id = ? AND status = 'pending'").run(otherId);
 
     // --- history and queue ---
     const moved = await db.prepare("UPDATE message_log SET lead_id = ? WHERE lead_id = ?").run(keepId, otherId);

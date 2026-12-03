@@ -28,6 +28,7 @@ function formatPolicy(row: DeskPolicy) {
     stopSequenceOnReply: Boolean(row.stop_sequence_on_reply ?? 1),
     defaultInboundSource: row.default_inbound_source ?? null,
     nameFallback: row.name_fallback ?? DEFAULT_NAME_FALLBACK,
+    automationRulesPaused: Boolean(row.automation_rules_paused),
     sendingKillSwitch,
     aiKillSwitch,
   };
@@ -59,6 +60,7 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       stopSequenceOnReply?: boolean;
       defaultInboundSource?: string | null;
       nameFallback?: string;
+      automationRulesPaused?: boolean;
     };
 
     let nameFallback: string | undefined;
@@ -206,6 +208,7 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
         stop_sequence_on_reply = ?,
         default_inbound_source = ?,
         name_fallback = ?,
+        automation_rules_paused = ?,
         updated_at = ?
       WHERE id = 1
     `).run(
@@ -223,6 +226,7 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       body.stopSequenceOnReply !== undefined ? (body.stopSequenceOnReply ? 1 : 0) : (current.stop_sequence_on_reply ?? 1),
       defaultInboundSource !== undefined ? defaultInboundSource : current.default_inbound_source ?? null,
       nameFallback ?? current.name_fallback ?? DEFAULT_NAME_FALLBACK,
+      body.automationRulesPaused !== undefined ? (body.automationRulesPaused ? 1 : 0) : current.automation_rules_paused ?? 0,
       now
     );
 

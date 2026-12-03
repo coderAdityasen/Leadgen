@@ -3,6 +3,7 @@ import { generateUlid, type InboundWire } from "@leaddesk/shared";
 import { requireExtensionDevice } from "../auth.js";
 import { quietHoursCover, type DeskPolicy } from "../policy.js";
 import { applyInboundRules, type InboundRuleOutcome } from "../optOut.js";
+import { emitAutomationEvent, onCustomerMessage, scheduleDrain } from "../automation.js";
 import { defaultInboundSource, placeholderName } from "../crm.js";
 import {
   type AiSettingsRow,
@@ -255,6 +256,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
         return {
           leadId: matchedPhone.lead_id as string,
           leadRow: await db.prepare("SELECT * FROM lead WHERE id = ?").get(matchedPhone.lead_id) as any,
+          created: false,
         };
       }
 
@@ -269,8 +271,8 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       const source = await defaultInboundSource(db);
       await db.prepare(`
         INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message,
-                          wa_contact_name, name_is_placeholder, created_at, updated_at, stage_changed_at, source)
-        VALUES (?, ?, '', ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?)
+                          wa_contact_name, name_is_placeholder, created_at, updated_at, stage_changed_at, source, created_via)
+        VALUES (?, ?, '', ?, 0, 0, 0, 0, ?, ?, ?, ?, ?, ?, 'inbound')
       `).run(newLeadId, displayName, stageId, contactName, contactName ? 0 : 1, now, now, now, source);
 
       const phoneId = generateUlid("phn");
@@ -280,9 +282,14 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
         VALUES (?, ?, ?, ?, ?, 1, ?)
       `).run(phoneId, newLeadId, e164, contactJid, contactLid, now);
 
+      // A WhatsApp message from someone new: "new lead" rules (e.g. Welcome). Our own (fromMe)
+      // message to a new number creates the lead but is not an enquiry.
+      if (!fromMe) await emitAutomationEvent(db, { type: "lead_created", leadId: newLeadId, origin: "inbound" }, now);
+
       return {
         leadId: newLeadId,
         leadRow: await db.prepare("SELECT * FROM lead WHERE id = ?").get(newLeadId) as any,
+        created: true,
       };
     });
 
@@ -305,6 +312,16 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       if (ruleOutcome) {
         leadRow = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as any;
       }
+      // Automation: replied_at on the enrollment, close a no-reply wait, lead_replied event.
+      // Uses the timestamps from before this message moves last_inbound_at forward.
+      if (!resolved.created) {
+        await onCustomerMessage(db, {
+          id: leadId,
+          last_inbound_at: resolved.leadRow?.last_inbound_at ?? null,
+          last_outbound_at: resolved.leadRow?.last_outbound_at ?? null,
+        }, waTimestampMs, now);
+      }
+      scheduleDrain(db);
     }
 
     const msgId = generateUlid("msg");

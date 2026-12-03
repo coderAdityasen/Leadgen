@@ -34,6 +34,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         name: r.name,
         enabled: Boolean(r.enabled),
         stepCount: r.step_count,
+        noReplyWaitHours: r.no_reply_wait_hours ?? 48,
         updatedAt: new Date(r.updated_at).toISOString(),
       })),
     });
@@ -63,6 +64,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       id,
       name,
       enabled: true,
+      noReplyWaitHours: 48,
       steps: [],
       createdAt: new Date(now).toISOString(),
       updatedAt: new Date(now).toISOString(),
@@ -92,6 +94,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       id: seq.id,
       name: seq.name,
       enabled: Boolean(seq.enabled),
+      noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
       steps: steps.map((s) => ({
         id: s.id,
         position: s.position,
@@ -107,7 +110,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
   app.patch("/sequences/:sequenceId", async (request, reply) => {
     await requireOperatorSession(request, reply);
     const { sequenceId } = request.params as { sequenceId: string };
-    const body = (request.body ?? {}) as { name?: string; enabled?: boolean };
+    const body = (request.body ?? {}) as { name?: string; enabled?: boolean; noReplyWaitHours?: unknown };
     const db = app.db;
 
     const seq = await db.prepare("SELECT * FROM sequence WHERE id = ?").get(sequenceId) as any;
@@ -122,15 +125,28 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         error: { code: "validation", message: "name must be a non-empty string.", details: {} },
       });
     }
+    if (
+      body.noReplyWaitHours !== undefined &&
+      (!Number.isInteger(body.noReplyWaitHours) || (body.noReplyWaitHours as number) < 1 || (body.noReplyWaitHours as number) > 720)
+    ) {
+      return reply.code(400).send({
+        error: { code: "validation", message: "noReplyWaitHours must be a whole number from 1 to 720.", details: {} },
+      });
+    }
     const newName = body.name !== undefined ? body.name.trim().slice(0, 200) : seq.name;
     const newEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : seq.enabled;
+    const newWait = body.noReplyWaitHours !== undefined ? (body.noReplyWaitHours as number) : seq.no_reply_wait_hours ?? 48;
     const now = Date.now();
 
-    await db.prepare(`
-      UPDATE sequence
-      SET name = ?, enabled = ?, updated_at = ?
-      WHERE id = ?
-    `).run(newName, newEnabled, now, sequenceId);
+    await db.transaction(async () => {
+      await db.prepare(`
+        UPDATE sequence
+        SET name = ?, enabled = ?, no_reply_wait_hours = ?, updated_at = ?
+        WHERE id = ?
+      `).run(newName, newEnabled, newWait, now, sequenceId);
+      // Rules that start this sequence cannot work while it is off: turn them off and say why.
+      if (seq.enabled && !newEnabled) await disableRulesForSequence(db, sequenceId, "sequence_disabled", now);
+    });
 
     const steps = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? ORDER BY position ASC").all(sequenceId) as any[];
 
@@ -138,6 +154,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       id: sequenceId,
       name: newName,
       enabled: Boolean(newEnabled),
+      noReplyWaitHours: newWait,
       steps: steps.map((s) => ({
         id: s.id,
         position: s.position,
@@ -186,6 +203,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     await db.transaction(async () => {
       await db.prepare("DELETE FROM sequence_step WHERE sequence_id = ?").run(sequenceId);
       await db.prepare("DELETE FROM sequence WHERE id = ?").run(sequenceId);
+      await disableRulesForSequence(db, sequenceId, "sequence_deleted", Date.now());
     });
 
     return reply.code(204).send();
@@ -268,6 +286,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       id: seq.id,
       name: seq.name,
       enabled: Boolean(seq.enabled),
+      noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
       steps: updatedSteps.map((s) => ({
         id: s.id,
         position: s.position,
@@ -411,11 +430,34 @@ export interface RouteResult {
  * Enroll a lead in a sequence: materializes step 0 into the outbound queue. Shared by the
  * dashboard route and the WhatsApp side panel. Idempotent on `idempotencyKey`.
  */
+/** Turn off rules that start or watch a sequence that is gone / off (same transaction as the change). */
+export async function disableRulesForSequence(db: Db, sequenceId: string, reason: string, now: number): Promise<number> {
+  const r = await db.prepare(`
+    UPDATE automation_rule SET enabled = 0, disabled_reason = ?, updated_at = ?
+    WHERE enabled = 1 AND (enroll_sequence_id = ? OR trigger_sequence_id = ?)
+  `).run(reason, now, sequenceId, sequenceId);
+  return r.changes;
+}
+
+export interface EnrollOptions {
+  /** Stop a running (mid-sequence) enrollment and start this one (rule "Stop it, start this one"). */
+  replace?: boolean;
+  /**
+   * Close an enrollment that already sent every step and is only waiting out its no-reply window
+   * (stop_reason 'superseded'). Default true: a new sequence always wins over a finished one.
+   */
+  supersedeWaiting?: boolean;
+  sourceRuleId?: string | null;
+  /** claim_priority for the first step (Welcome jumps ahead of older drip; still kind 'sequence'). */
+  claimPriority?: number | null;
+}
+
 export async function enrollLeadInSequence(
   db: Db,
   sequenceId: string,
   leadId: string,
-  idempotencyKey: string
+  idempotencyKey: string,
+  opts: EnrollOptions = {}
 ): Promise<RouteResult> {
   const res = (code: number, body: any): RouteResult => ({ code, body });
   const now = Date.now();
@@ -467,7 +509,9 @@ export async function enrollLeadInSequence(
 
   // Check one active enrollment per lead across all sequences
   const existingActive = await db.prepare("SELECT * FROM sequence_enrollment WHERE lead_id = ? AND status = 'active'").get(leadId) as any;
-  if (existingActive) {
+  const existingWaiting = Boolean(existingActive && existingActive.last_step_sent_at != null);
+  const closeExisting = Boolean(existingActive && ((existingWaiting && opts.supersedeWaiting !== false) || opts.replace));
+  if (existingActive && !closeExisting) {
     return res(409, {
       error: { code: "already_enrolled", message: "Lead already has an active sequence enrollment.", details: {} },
     });
@@ -498,17 +542,29 @@ export async function enrollLeadInSequence(
   const stepIdempotencyKey = `seq:${enrollmentId}:${step0.id}`;
 
   await db.transaction(async () => {
+    if (closeExisting) {
+      // Finished-and-waiting -> 'superseded'; running and replaced by a rule -> 'replaced'.
+      await db.prepare(`
+        UPDATE sequence_enrollment
+        SET status = 'stopped', stopped_at = ?, stop_reason = ?, no_reply_due_at = NULL
+        WHERE id = ? AND status = 'active'
+      `).run(now, existingWaiting ? "superseded" : "replaced", existingActive.id);
+      await db.prepare(`
+        UPDATE outbound_queue SET status = 'cancelled', last_error = 'superseded'
+        WHERE enrollment_id = ? AND status IN ('queued', 'needs_approval')
+      `).run(existingActive.id);
+    }
     await db.prepare(`
       INSERT INTO sequence_enrollment (
-        id, sequence_id, lead_id, status, current_step_id, started_at, idempotency_key
-      ) VALUES (?, ?, ?, 'active', ?, ?, ?)
-    `).run(enrollmentId, sequenceId, leadId, step0.id, now, idempotencyKey);
+        id, sequence_id, lead_id, status, current_step_id, started_at, idempotency_key, source_rule_id
+      ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?)
+    `).run(enrollmentId, sequenceId, leadId, step0.id, now, idempotencyKey, opts.sourceRuleId ?? null);
 
     await db.prepare(`
       INSERT INTO outbound_queue (
         id, lead_id, phone_id, to_e164, to_jid, needs_resolve, body, kind, status,
-        earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?)
+        earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at, claim_priority
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?, ?)
     `).run(
       outboundId,
       leadId,
@@ -522,7 +578,8 @@ export async function enrollLeadInSequence(
       enrollmentId,
       step0.id,
       stepIdempotencyKey,
-      now
+      now,
+      opts.claimPriority ?? null
     );
   });
 
@@ -530,6 +587,7 @@ export async function enrollLeadInSequence(
     id: enrollmentId,
     sequenceId,
     leadId: leadId,
+    ...(closeExisting ? { replacedEnrollmentId: existingActive.id } : {}),
     status: "active",
     currentStepId: step0.id,
     startedAt: new Date(now).toISOString(),

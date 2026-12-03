@@ -71,7 +71,9 @@ export const KIND_PRIORITY: Record<OutboundQueueRow["kind"], number> = {
   ai_reply: 2,
   sequence: 3,
 };
-const KIND_PRIORITY_SQL = `CASE q.kind WHEN 'manual' THEN 0 WHEN 'scheduled' THEN 1 WHEN 'ai_reply' THEN 2 ELSE 3 END`;
+// claim_priority (set on the first step of a Welcome started by a "new lead" rule) overrides the
+// kind's lane; the row stays kind 'sequence', so it still counts toward and rolls with the daily cap.
+const KIND_PRIORITY_SQL = `COALESCE(q.claim_priority, CASE q.kind WHEN 'manual' THEN 0 WHEN 'scheduled' THEN 1 WHEN 'ai_reply' THEN 2 ELSE 3 END)`;
 /** How many due rows one claim looks at. */
 export const CLAIM_CANDIDATE_LIMIT = 50;
 
