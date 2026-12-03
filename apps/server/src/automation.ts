@@ -295,7 +295,9 @@ async function processEvent(db: Db, ev: AutomationEvent, rules: AutomationRule[]
   const applied = (await db
     .prepare("SELECT DISTINCT rule_id FROM automation_run WHERE lead_id = ? AND outcome = 'applied'")
     .all(ev.lead_id)) as { rule_id: string }[];
-  const plan = planActions(ev, lead, rules, {
+  // "Apply to existing leads" targets one rule, whatever sits above it.
+  const pool = ev.origin === "backfill" && ev.caused_by_rule_id ? rules.filter((r) => r.id === ev.caused_by_rule_id) : rules;
+  const plan = planActions(ev, lead, pool, {
     globalPaused: Boolean(paused?.p),
     appliedRuleIds: new Set(applied.map((r) => r.rule_id)),
     usableSequenceIds: usable,
