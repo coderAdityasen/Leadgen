@@ -202,7 +202,7 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
                     dueAt = nextOpenMinute(earliestDueAt, policy, tz);
                   }
 
-                  const concreteBody = renderStepBody(nextStep.body, lead.display_name);
+                  const concreteBody = renderStepBody(nextStep.body, lead, policy.name_fallback);
                   const nextOutboundId = generateUlid("out");
                   const nextToJid = primaryPhone.wa_lid || primaryPhone.wa_jid || null;
                   const needsResolve = nextToJid ? 0 : 1;

@@ -85,6 +85,14 @@ export function PersonalCell({ lead, showToggles = true }: { lead: LeadCard; sho
             Hidden number
           </span>
         )}
+        {lead.possibleDuplicateOf && (
+          <span
+            title="WhatsApp shows the same number on another lead. Open the lead to merge them."
+            className="inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 text-[10.5px] font-bold text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+          >
+            Possible duplicate
+          </span>
+        )}
         {lead.archivedAt && (
           <span className="inline-flex items-center rounded-full bg-slate-200 px-2 py-0.5 text-[10.5px] font-bold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
             Archived

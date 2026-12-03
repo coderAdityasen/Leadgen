@@ -36,6 +36,8 @@ Status of every item lives in [CHANGELOG.md](./CHANGELOG.md).
 | 8 | Board shows newest 500; counts vs cards mismatch; filters/select-all/bulk act on the partial set | `crm.ts getBoard` `LIMIT 500` across all stages; `LeadsView.tsx` filters in the browser; `runBulk` fires one PATCH per lead in parallel; `buildCards` loads every active enrollment and pending row of the account | P2 |
 | 9 | No agents / assignment; everyone shares one owner login | `app_user.role` CHECK allows only `superadmin`/`owner`; `lead` has no owner column; no scoping | P3 |
 | 10 | No lead source / campaign / tags; no source report | `lead` table has no such columns; no report route | P4 |
+| 11 | Drip greets "Hi +91…" / "Hi WhatsApp contact (hidden number …)"; quick replies sent with literal `{{display_name}}` | `renderStepBody` ignores `name_is_placeholder`; manual/scheduled sends never render tokens | D1 (done) |
+| 12 | Same person as hidden-number lead + phone lead, no merge (N3) | lid matches lead A, phone matches lead B | N3 (done) |
 
 ## Phase 1: messaging correctness (done)
 
@@ -109,7 +111,7 @@ repeats a lead, counts equal SQL truth, bulk is atomic per chunk, import dedupe 
 **Control DB** `migrations-control/002_agents.sql`: rebuild `app_user` CHECK to
 `('superadmin', 'owner', 'agent')` (SQLite needs a table copy; done inside one migration with
 `PRAGMA foreign_keys` off/on).
-**Tenant DB** `007_assignment.sql`: `lead.assigned_user_id` (+ index with stage), 
+**Tenant DB** `011_assignment.sql` (007–010 are taken): `lead.assigned_user_id` (+ index with stage), 
 `outbound_queue.sent_by_user_id`, `message_log.sent_by_user_id`, `desk_policy.round_robin_enabled`,
 `round_robin_cursor` table.
 **API**
@@ -135,6 +137,14 @@ bulk patch (add/remove tags); board filters `source`, `campaign`, `tag`; `GET/PU
 first-reply rate (from `message_log`).
 **Web**: Source dropdown + campaign + tags on Add Lead / lead detail / WhatsApp panel; filters;
 Reports → Sources table.
+
+## D1 personalisation and N3 merge (done, 2026-12-03)
+
+* `src/template.ts` renders `{{display_name}}` / `{{first_name}}` for sequences, manual and
+  scheduled sends; placeholder names use `desk_policy.name_fallback` (migration `009`).
+* `src/merge.ts` + `POST /leads/:id/merge`, `POST /leads/:id/dismiss-duplicate`; inbound sets
+  `lead.possible_duplicate_of` (migration `010`). P3 scoping must include the merge route
+  (owner only, or both leads assigned to the agent).
 
 ## Test plan
 

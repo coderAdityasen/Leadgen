@@ -95,6 +95,10 @@ interface LeadDetail {
   source?: string | null;
   campaign?: string | null;
   tags?: string[];
+  /** Another lead that looks like the same person (hidden number + phone, N3). */
+  possibleDuplicateOf?: string | null;
+  /** Set on a lead that was merged into another one. */
+  mergedInto?: string | null;
   archivedAt: string | null;
   phones: PhoneItem[];
   createdAt: string;
@@ -129,6 +133,49 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   const [composeBusy, setComposeBusy] = useState<"send" | "schedule" | null>(null);
   const [composeError, setComposeError] = useState<string | null>(null);
   const [composeSuccess, setComposeSuccess] = useState<string | null>(null);
+
+  // Possible duplicate (same person as a hidden-number lead and a phone lead).
+  const [dupLead, setDupLead] = useState<LeadDetail | null>(null);
+  const [mergeBusy, setMergeBusy] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  useEffect(() => {
+    const otherId = lead?.possibleDuplicateOf;
+    if (!otherId) {
+      setDupLead(null);
+      return;
+    }
+    apiRequest<LeadDetail>(`/api/v1/leads/${otherId}`)
+      .then(setDupLead)
+      .catch(() => setDupLead(null));
+  }, [lead?.possibleDuplicateOf]);
+
+  const handleMerge = async () => {
+    if (!lead || !dupLead) return;
+    if (!window.confirm(`Merge "${dupLead.displayName}" into "${lead.displayName}"? Messages, numbers, tags and sequences move here; the other lead is archived.`)) return;
+    setMergeBusy(true);
+    setMergeError(null);
+    try {
+      await apiRequest(`/api/v1/leads/${lead.id}/merge`, { method: "POST", body: JSON.stringify({ otherLeadId: dupLead.id }) });
+      await loadLead();
+    } catch (err: unknown) {
+      setMergeError((err as { message?: string }).message || "Merge failed");
+    } finally {
+      setMergeBusy(false);
+    }
+  };
+
+  const handleDismissDuplicate = async () => {
+    if (!lead) return;
+    setMergeBusy(true);
+    try {
+      await apiRequest(`/api/v1/leads/${lead.id}/dismiss-duplicate`, { method: "POST", body: "{}" });
+      await loadLead();
+    } catch (err: unknown) {
+      setMergeError((err as { message?: string }).message || "Could not dismiss");
+    } finally {
+      setMergeBusy(false);
+    }
+  };
 
   const loadScheduled = async () => {
     try {
@@ -432,6 +479,35 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
           </button>
         )}
       </div>
+
+      {lead.mergedInto && (
+        <div className="p-3 rounded-lg bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-sm" role="status">
+          This lead was merged into another lead.{" "}
+          <button type="button" className="underline font-semibold" onClick={() => navigate(`/leads/${lead.mergedInto}`)}>
+            Open the merged lead
+          </button>
+        </div>
+      )}
+      {!lead.mergedInto && lead.possibleDuplicateOf && dupLead && (
+        <div className="p-4 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200 text-sm space-y-2" role="alert">
+          <div>
+            <strong>Possible duplicate.</strong> WhatsApp shows this is the same number as{" "}
+            <button type="button" className="underline font-semibold" onClick={() => navigate(`/leads/${dupLead.id}`)}>
+              {dupLead.displayName}
+            </button>
+            {dupLead.phones[0]?.e164 ? ` (${dupLead.phones[0].e164})` : ""}.
+          </div>
+          {mergeError && <div className="text-rose-700 dark:text-rose-300">{mergeError}</div>}
+          <div className="flex flex-wrap gap-2">
+            <button type="button" className="btn btn-primary text-xs px-3 py-1.5 rounded-lg" disabled={mergeBusy} onClick={handleMerge}>
+              Merge into this lead
+            </button>
+            <button type="button" className="btn btn-secondary text-xs px-3 py-1.5 rounded-lg" disabled={mergeBusy} onClick={handleDismissDuplicate}>
+              Not the same person
+            </button>
+          </div>
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Column: Properties & Automation Toggles */}

@@ -3,6 +3,7 @@ import { requireOperatorSession } from "../auth.js";
 import type { DeskPolicy } from "../policy.js";
 import { splitKeywords, normalizeKeywordList } from "../optOut.js";
 import { canonicalSource } from "../leadSource.js";
+import { DEFAULT_NAME_FALLBACK, normalizeNameFallback } from "../template.js";
 
 function isValidHHMM(time: string): boolean {
   return /^([01]\d|2[0-3]):([0-5]\d)$/.test(time);
@@ -26,6 +27,7 @@ function formatPolicy(row: DeskPolicy) {
     optInKeywords: splitKeywords(row.opt_in_keywords ?? ""),
     stopSequenceOnReply: Boolean(row.stop_sequence_on_reply ?? 1),
     defaultInboundSource: row.default_inbound_source ?? null,
+    nameFallback: row.name_fallback ?? DEFAULT_NAME_FALLBACK,
     sendingKillSwitch,
     aiKillSwitch,
   };
@@ -56,7 +58,19 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       optInKeywords?: string[];
       stopSequenceOnReply?: boolean;
       defaultInboundSource?: string | null;
+      nameFallback?: string;
     };
+
+    let nameFallback: string | undefined;
+    if (body.nameFallback !== undefined) {
+      const v = normalizeNameFallback(body.nameFallback);
+      if (v === null) {
+        return reply.code(400).send({
+          error: { code: "validation", message: "nameFallback must be 1-40 characters (no {{ }}).", details: {} },
+        });
+      }
+      nameFallback = v;
+    }
 
     let defaultInboundSource: string | null | undefined;
     if (body.defaultInboundSource !== undefined) {
@@ -191,6 +205,7 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
         opt_in_keywords = ?,
         stop_sequence_on_reply = ?,
         default_inbound_source = ?,
+        name_fallback = ?,
         updated_at = ?
       WHERE id = 1
     `).run(
@@ -207,6 +222,7 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       optInKeywords ?? current.opt_in_keywords ?? "",
       body.stopSequenceOnReply !== undefined ? (body.stopSequenceOnReply ? 1 : 0) : (current.stop_sequence_on_reply ?? 1),
       defaultInboundSource !== undefined ? defaultInboundSource : current.default_inbound_source ?? null,
+      nameFallback ?? current.name_fallback ?? DEFAULT_NAME_FALLBACK,
       now
     );
 

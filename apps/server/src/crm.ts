@@ -43,6 +43,8 @@ export interface LeadCard {
   source: string | null;
   campaign: string | null;
   tags: string[];
+  /** Another lead that looks like the same person (N3); merge or dismiss. */
+  possibleDuplicateOf: string | null;
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;
@@ -181,6 +183,7 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     source: r.source ?? null,
     campaign: r.campaign ?? null,
     tags: tagMap.get(r.id) ?? [],
+    possibleDuplicateOf: r.possible_duplicate_of ?? null,
     archivedAt: iso(r.archived_at),
     primaryPhone: r.primary_e164 ?? null,
     waJid: r.primary_wa_jid ?? null,

@@ -17,6 +17,8 @@ export interface DeskPolicy {
   stop_sequence_on_reply?: number;
   /** Source for leads created from WhatsApp (migration 008). */
   default_inbound_source?: string | null;
+  /** Greeting word for leads without a real name, e.g. "there" (migration 009). */
+  name_fallback?: string | null;
   updated_at: number;
 }
 

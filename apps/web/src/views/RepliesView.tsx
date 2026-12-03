@@ -38,8 +38,8 @@ export function RepliesView() {
 
     // Client check on placeholders
     const matches = bodyText.match(/\{\{([^}]+)\}\}/g);
-    if (matches && matches.some((m) => m !== "{{display_name}}")) {
-      setError("Only {{display_name}} placeholder is permitted in templates.");
+    if (matches && matches.some((m) => m !== "{{display_name}}" && m !== "{{first_name}}")) {
+      setError("Only {{display_name}} and {{first_name}} placeholders are permitted in templates.");
       return;
     }
 
@@ -227,7 +227,9 @@ export function RepliesView() {
                   className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm font-mono transition-colors"
                 />
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                  Supported token: <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 font-mono">{"{{display_name}}"}</code>
+                  Supported tokens: <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 font-mono">{"{{display_name}}"}</code>{" "}
+                  <code className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-indigo-600 dark:text-indigo-400 font-mono">{"{{first_name}}"}</code>{" "}
+                  (filled in when the message is queued; leads without a real name get the greeting set in Settings).
                 </p>
               </div>
 
@@ -265,7 +267,7 @@ export function RepliesView() {
               <div className="p-4 rounded-xl bg-slate-100 dark:bg-slate-950 flex flex-col items-end">
                 <div className="max-w-[85%] rounded-2xl rounded-tr-sm px-4 py-2.5 text-sm shadow-sm bg-[#DCF8C6] text-slate-900 dark:bg-[#005c4b] dark:text-slate-100 leading-relaxed font-sans">
                   <p className="whitespace-pre-wrap m-0">
-                    {bodyText.replace(/\{\{display_name\}\}/g, "Alex Johnson")}
+                    {bodyText.replace(/\{\{display_name\}\}/g, "Alex Johnson").replace(/\{\{first_name\}\}/g, "Alex")}
                   </p>
                   <div className="flex items-center justify-end gap-1 mt-1 text-[10px] text-slate-500 dark:text-slate-400">
                     <span>Just now</span>
