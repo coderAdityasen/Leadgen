@@ -29,6 +29,15 @@ interface StatusOverview {
     aiThisHour: number;
     aiHourlyCap: number;
   };
+  automation?: {
+    activeRules: number;
+    totalRules: number;
+    paused: boolean;
+    actionsLast24h: number;
+    queuedAutomated: number;
+    backlogDays: number | null;
+    backlogWarning: boolean;
+  };
   ai: {
     keySet: boolean;
     consecutiveFailures: number;
@@ -102,6 +111,18 @@ export function DashboardView() {
 
       {/* Services Modal Drawer */}
       <ServicesModal isOpen={servicesModalOpen} onClose={() => setServicesModalOpen(false)} />
+
+      {status?.automation?.backlogWarning && (
+        <div role="alert" className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-sm dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200 flex flex-wrap items-center gap-3">
+          <span className="flex-1">
+            <strong>Automated messages are piling up.</strong> {status.automation.queuedAutomated} are waiting to go out in the next
+            3 days, but your limit is {status.caps.automatedCap} a day, so it will take about {status.automation.backlogDays} days.
+            New leads’ first messages still go first; drip messages wait.
+          </span>
+          <button type="button" onClick={() => navigate("/queue")} className="font-bold hover:underline">Open Queue →</button>
+          <button type="button" onClick={() => navigate("/automations")} className="font-bold hover:underline">Automations →</button>
+        </div>
+      )}
 
       {/* Metric Cards Row */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
@@ -289,6 +310,24 @@ export function DashboardView() {
           </div>
         </div>
       </div>
+
+      {status?.automation && status.automation.totalRules > 0 && (
+        <div className="bg-white dark:bg-slate-900 rounded-2xl px-5 py-4 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-wrap items-center gap-x-6 gap-y-2 text-sm">
+          <span className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Automations</span>
+          {status.automation.paused ? (
+            <span className="font-semibold text-amber-700 dark:text-amber-300">Paused</span>
+          ) : (
+            <span className="font-semibold text-slate-900 dark:text-white">
+              {status.automation.activeRules} rule{status.automation.activeRules === 1 ? "" : "s"} on
+            </span>
+          )}
+          <span className="text-slate-600 dark:text-slate-300">{status.automation.actionsLast24h} actions in the last 24 hours</span>
+          <span className="flex-1" />
+          <button type="button" onClick={() => navigate("/automations")} className="text-indigo-600 dark:text-indigo-400 hover:underline font-bold text-xs">
+            Manage →
+          </button>
+        </div>
+      )}
 
       {/* Core Features Hub */}
       <div>

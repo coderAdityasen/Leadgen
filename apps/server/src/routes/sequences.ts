@@ -43,11 +43,17 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
   // POST /sequences
   app.post("/sequences", async (request, reply) => {
     await requireOperatorSession(request, reply);
-    const body = (request.body ?? {}) as { name?: string };
+    const body = (request.body ?? {}) as { name?: string; noReplyWaitHours?: unknown };
 
     if (!body.name || !body.name.trim()) {
       return reply.code(400).send({
         error: { code: "validation", message: "name is required.", details: {} },
+      });
+    }
+    const wait = body.noReplyWaitHours === undefined ? 48 : body.noReplyWaitHours;
+    if (!Number.isInteger(wait) || (wait as number) < 1 || (wait as number) > 720) {
+      return reply.code(400).send({
+        error: { code: "validation", message: "noReplyWaitHours must be a whole number from 1 to 720.", details: {} },
       });
     }
 
@@ -56,15 +62,15 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     const name = body.name.trim();
 
     await app.db.prepare(`
-      INSERT INTO sequence (id, name, enabled, created_at, updated_at)
-      VALUES (?, ?, 1, ?, ?)
-    `).run(id, name, now, now);
+      INSERT INTO sequence (id, name, enabled, no_reply_wait_hours, created_at, updated_at)
+      VALUES (?, ?, 1, ?, ?, ?)
+    `).run(id, name, wait, now, now);
 
     return reply.code(201).send({
       id,
       name,
       enabled: true,
-      noReplyWaitHours: 48,
+      noReplyWaitHours: wait,
       steps: [],
       createdAt: new Date(now).toISOString(),
       updatedAt: new Date(now).toISOString(),
@@ -362,6 +368,9 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         currentStepId: r.current_step_id,
         startedAt: new Date(r.started_at).toISOString(),
         stoppedAt: r.stopped_at ? new Date(r.stopped_at).toISOString() : null,
+        // Automation rules: every step sent, waiting to see if the lead replies (still "active").
+        waitingForReplyUntil:
+          r.status === "active" && r.no_reply_due_at ? new Date(r.no_reply_due_at).toISOString() : null,
       })),
     });
   });

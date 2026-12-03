@@ -24,6 +24,8 @@ export const MAX_DEPTH = 3;
 export const WELCOME_CLAIM_PRIORITY = 2;
 export const EVENT_MAX_ATTEMPTS = 5;
 const PRUNE_DONE_AFTER_MS = 7 * 24 * 3600_000;
+/** The run log (rule page + lead page history) keeps 180 days. */
+const PRUNE_RUNS_AFTER_MS = 180 * 24 * 3600_000;
 
 export interface RuleConditions {
   stageIds?: string[];
@@ -455,6 +457,7 @@ export async function automationTick(db: Db, nowMs = Date.now()): Promise<void> 
   await closeDueNoReplyWaits(db, nowMs);
   await drainAutomation(db, nowMs);
   await db.prepare("DELETE FROM automation_event WHERE status = 'done' AND processed_at < ?").run(nowMs - PRUNE_DONE_AFTER_MS);
+  await db.prepare("DELETE FROM automation_run WHERE created_at < ?").run(nowMs - PRUNE_RUNS_AFTER_MS);
 }
 
 /* ------------------------------------------------------------------ inbound helpers */
@@ -465,6 +468,9 @@ export async function automationTick(db: Db, nowMs = Date.now()): Promise<void> 
  * `replied`, and emits `lead_replied` when this is the first customer message after our last
  * outbound. Call before `last_inbound_at` is moved forward.
  */
+/** How far a WhatsApp message timestamp may trail our ack time and still count as a reply. */
+export const REPLY_CLOCK_SKEW_MS = 60_000;
+
 export async function onCustomerMessage(
   db: Db,
   lead: { id: string; last_inbound_at: number | null; last_outbound_at: number | null },
@@ -481,8 +487,11 @@ export async function onCustomerMessage(
     WHERE lead_id = ? AND status = 'active' AND started_at < ?
   `).run(waTimestampMs, nowMs, lead.id, waTimestampMs);
 
+  // WhatsApp timestamps are whole seconds on WhatsApp's clock, while last_outbound_at is our
+  // server's ms at ack time (after the send). A reply a second later can therefore look "older"
+  // than our message; only a message clearly written before our send (history catch-up) is not a reply.
   const out = lead.last_outbound_at;
-  if (out != null && waTimestampMs > out && (lead.last_inbound_at == null || lead.last_inbound_at < out)) {
+  if (out != null && waTimestampMs + REPLY_CLOCK_SKEW_MS > out && (lead.last_inbound_at == null || lead.last_inbound_at < out)) {
     await emitAutomationEvent(db, { type: "lead_replied", leadId: lead.id, origin: "inbound" }, nowMs);
   }
 }

@@ -28,6 +28,16 @@ The product idea in Claude’s spec is right and should be built. The four trigg
 * **Code:** `apps/server/src/automation.ts` (emit, planner, drain, sweep, inbound helper),
   `apps/server/src/automationRules.ts` (parse, validate, cycle check, storage),
   `apps/server/src/routes/automation.ts` (API), migration `011_automation_rules.sql`.
+* **Reply clock tolerance:** WhatsApp times are whole seconds on WhatsApp's clock; a message up to
+  60 s older than our ack still counts as a reply (found by the fake-WhatsApp e2e).
+* **Backfill** ("Apply to existing leads") targets only that rule, even if a rule above it would
+  match first; it refuses a rule that is off, and caps at 20,000 leads. Preview returns the cap so
+  the page can say how many days the first messages take.
+* **Backlog warning** (`/status` → `automation.backlogWarning`): automated messages queued for the
+  next 3 days need more than 3 days of the daily cap. Shown with or without rules.
+* **Run log** is kept 180 days (migration `012` adds its time index); done events 7 days.
+* **Web:** `/automations` (`AutomationsView.tsx`, `automationRules.ts`), plus Sequences, Leads
+  (bulk "Move only"), Import, Settings, Lead page and Dashboard wiring.
 
 
 ---

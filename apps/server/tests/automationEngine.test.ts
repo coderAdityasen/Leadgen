@@ -331,6 +331,9 @@ describe("automation engine (API + queue)", () => {
     let [e] = await enrollmentOf(l.id);
     expect(e.status).toBe("active"); // stays active through the wait
     expect(e.no_reply_due_at).toBeGreaterThanOrEqual(sentAt + 48 * H - 5000);
+    // The API shows the wait so the screens can say "All sent · waiting for reply".
+    const listed = (await app.inject({ method: "GET", url: `/api/v1/enrollments?leadId=${l.id}`, headers })).json().items[0];
+    expect(listed).toMatchObject({ status: "active", waitingForReplyUntil: new Date(e.no_reply_due_at).toISOString() });
 
     expect(await closeDueNoReplyWaits(db, sentAt + 47 * H)).toBe(0);
     expect(await closeDueNoReplyWaits(db, sentAt + 49 * H)).toBe(1);
@@ -361,6 +364,26 @@ describe("automation engine (API + queue)", () => {
     const row = (await db.prepare("SELECT stage_id FROM lead WHERE id = ?").get(l.id)) as { stage_id: string };
     expect(row.stage_id).toBe("stg_contacted");
     expect(await count("SELECT COUNT(*) AS n FROM automation_event WHERE type = 'lead_replied'")).toBe(1);
+  });
+
+  it("a fast reply whose WhatsApp time (whole seconds) is just before our ack still counts; an old one doesn't", async () => {
+    await mkRule({ trigger: { type: "lead_replied" }, conditions: { stageIds: ["stg_new"] }, actions: { moveStageId: "stg_contacted" }, runLimit: "every_time" });
+    const a = await newLead();
+    const b = await newLead();
+    for (const l of [a, b]) {
+      await app.inject({ method: "POST", url: `/api/v1/leads/${l.id}/send`, headers: { ...headers, "Idempotency-Key": `k-${l.id}` }, payload: { body: "hi" } });
+      await sendNext();
+    }
+    const outA = ((await db.prepare("SELECT last_outbound_at AS t FROM lead WHERE id = ?").get(a.id)) as { t: number }).t;
+    expect(outA).toBeGreaterThan(0);
+    // e2e finding: WhatsApp said 12:00:05 for a reply our server acked the send for at 12:00:05.700
+    await inbound(a.phone, "yes!", { waTimestamp: new Date(Math.floor(outA / 1000) * 1000 - 1000).toISOString() });
+    // a message from 10 minutes before our send, arriving late (offline catch-up), is not a reply
+    await inbound(b.phone, "old message", { waTimestamp: new Date(outA - 10 * 60_000).toISOString() });
+    await settle();
+    const stage = async (id: string) => ((await db.prepare("SELECT stage_id FROM lead WHERE id = ?").get(id)) as { stage_id: string }).stage_id;
+    expect(await stage(a.id)).toBe("stg_contacted");
+    expect(await stage(b.id)).toBe("stg_new");
   });
 
   it("with reply-stops-drip off, a reply still marks replied_at and closes a waiting enrollment", async () => {

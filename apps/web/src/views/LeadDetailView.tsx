@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { runText, type RunItem } from "../automationRules.js";
 import { apiRequest } from "../api.js";
 import { useRouter } from "../router.js";
 import { generateUlid } from "@leaddesk/shared";
@@ -24,6 +25,8 @@ interface LeadEnrollment {
   currentStepId: string | null;
   startedAt: string;
   stoppedAt: string | null;
+  /** Every step sent; waiting to see if the lead replies before a "no reply" rule runs. */
+  waitingForReplyUntil?: string | null;
 }
 
 interface LeadMessage {
@@ -119,6 +122,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   const [enrollments, setEnrollments] = useState<LeadEnrollment[]>([]);
   const [selectedSeqId, setSelectedSeqId] = useState("");
   const [enrolling, setEnrolling] = useState(false);
+  const [ruleRuns, setRuleRuns] = useState<RunItem[]>([]);
   const [timelineMessages, setTimelineMessages] = useState<LeadMessage[]>([]);
   const [notesError, setNotesError] = useState<string | null>(null);
   // Last notes value known to be persisted on the server; used to detect unsaved edits.
@@ -211,6 +215,9 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       setSequences(seqRes.items);
       setEnrollments(enrRes.items);
       setTimelineMessages(msgRes.items.reverse());
+      apiRequest<{ items: RunItem[] }>(`/api/v1/automation-runs?leadId=${encodeURIComponent(leadId)}&limit=20`)
+        .then((r) => setRuleRuns(r.items))
+        .catch(() => setRuleRuns([]));
       const enabledSeqs = seqRes.items.filter((s) => s.enabled && s.stepCount > 0);
       setSelectedSeqId((prev) =>
         prev && enabledSeqs.some((s) => s.id === prev) ? prev : enabledSeqs[0]?.id ?? ""
@@ -750,9 +757,15 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                         <div className="font-bold text-sm text-slate-900 dark:text-white">
                           {enr.sequenceName}
                         </div>
-                        <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 mt-1">
-                          In Progress
-                        </span>
+                        {enr.waitingForReplyUntil ? (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 mt-1">
+                            All sent · waiting for a reply until {new Date(enr.waitingForReplyUntil).toLocaleString()}
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 mt-1">
+                            In Progress
+                          </span>
+                        )}
                         <span className="text-xs text-slate-500 dark:text-slate-400 ml-2">
                           Enrolled {new Date(enr.startedAt).toLocaleDateString()}
                         </span>
@@ -766,7 +779,9 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                     </div>
                   ))}
               </div>
-            ) : (
+            ) : null}
+            {/* A lead only waiting for a reply can be put in another sequence (that ends the wait). */}
+            {!enrollments.some((e) => e.status === "active" && !e.waitingForReplyUntil) && (
               <div>
                 {sequences.filter((s) => s.enabled && s.stepCount > 0).length === 0 ? (
                   <p className="text-sm text-slate-400 dark:text-slate-500 m-0">
@@ -799,6 +814,25 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
               </div>
             )}
           </div>
+
+          {ruleRuns.length > 0 && (
+            <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-3">
+              <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Automations</h2>
+              <ul className="m-0 p-0 list-none space-y-2">
+                {ruleRuns.map((run) => (
+                  <li key={run.id} className="text-sm">
+                    <span className={run.outcome === "skipped" ? "text-slate-500" : "text-slate-800 dark:text-slate-200"}>
+                      {runText(run, {
+                        stage: (id) => stages.find((x) => x.id === id)?.name ?? "another stage",
+                        sequence: (id) => sequences.find((x) => x.id === id)?.name ?? "a sequence",
+                      })}
+                    </span>
+                    <span className="block text-xs text-slate-400">{new Date(run.at).toLocaleString()}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
 
         {/* Right Column: Lead Notes & Conversation Timeline */}

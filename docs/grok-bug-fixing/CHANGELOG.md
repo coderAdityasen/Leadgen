@@ -10,6 +10,81 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | P4 | Lead source / campaign / tags + source report | ✅ |
 | D1 | Personalisation: no "Hi +91…" / literal `{{display_name}}` (2026-12-03 complaint) | ✅ |
 | N3 | Duplicate hidden-number vs phone lead: warning + merge | ✅ |
+| A1–A3 | Automation rules (Claude's spec, corrected in `AUTOMATION.md`): engine, Automations page, existing screens | ✅ |
+
+## 2026-12-03: automation rules (approved by Aditya, built in 3 stages)
+
+Spec: `docs/grok-bug-fixing/AUTOMATION.md` (Claude's design, corrected against the code; "As built"
+lists where the build differs). Default automated cap stays 80; nothing is uncapped.
+
+### Stage 1 (`164f170`): engine
+* Migration `011`: `automation_rule`, `automation_event` (outbox), `automation_run` (log);
+  `sequence.no_reply_wait_hours` (48), enrollment `replied_at` / `last_step_sent_at` /
+  `no_reply_due_at` / `source_rule_id`, `lead.created_via`, `desk_policy.automation_rules_paused`,
+  `outbound_queue.claim_priority`.
+* Triggers: new lead (WhatsApp / manual / side panel; import only when ticked), enters a stage,
+  sequence finished with no reply, lead replied. First matching rule wins; guards for archived,
+  Do not message / STOP, paused lead, possible duplicate, no phone, sequence off, already enrolled,
+  once per lead, chain depth 3, global pause.
+* Welcome (first step of a "new lead" rule's sequence) gets `claim_priority = 2`: ahead of drip,
+  still `kind = 'sequence'`, counts toward the cap, rolls to tomorrow when the cap is full.
+* With zero rules nothing is written (no events, no waiting enrollments): the engine is invisible.
+
+### Stage 2 (`b9f4cca`): Automations page
+* API: `GET/POST/PATCH/DELETE /automation-rules`, `/reorder`, `/validate` (errors + warnings:
+  loops, shadowed rules, new leads a day vs the cap), `/templates` (4 starters filled from this
+  desk's stages / sequences), `/:id/backfill-preview` + `/:id/backfill` ("Apply to existing
+  leads", same SQL for count and run, only that rule), `GET /automation-runs` (paged log).
+* Web `/automations`: rules as sentences, on/off, reorder, stats, "Needs attention" when a
+  sequence was turned off, pause banner, templates when empty, side-panel editor with live
+  validation, "N leads already match: Apply / Not now" (with how many days the cap needs), run log.
+
+### Stage 3: existing screens + e2e
+* Sequences: "Treat as unanswered after [48] hours", "Used by rules", warning before turning off or
+  deleting a sequence that rules use, "All sent · waiting for reply" badge.
+* Leads: bulk "Move to stage" asks "Move and run rules / Move only" when a rule watches that stage;
+  a single move says which rule will run. Import: "Run new-lead rules for these leads" (off).
+* Settings: "Pause all automation rules". Lead page: "Automations" history; waiting enrollments
+  show the deadline and can be replaced by a manual enroll.
+* Dashboard: Automations strip (rules on, actions in 24 h) and a **backlog warning** when the
+  automated messages queued for the next 3 days need more than 3 days of the cap (`/status` →
+  `automation`). Migration `012`: run-log time index; run log kept 180 days.
+* `POST /sequences` accepts `noReplyWaitHours`; `/enrollments` returns `waitingForReplyUntil`.
+
+### New bugs found and fixed
+* **N7. Extension ack never set `lead.last_outbound_at`.** Only some send paths updated it, so
+  "did the lead reply to us?" could not see LeadDesk's own sends. *Fix (`164f170`):* the ack sets
+  it (MAX, never backwards).
+* **N8. Same-millisecond ULIDs are not ordered.** Events written in one ms could be processed out of
+  order. *Fix (`164f170`):* the drain orders by `rowid`.
+* **N9. Fast replies were not seen as replies (e2e).** WhatsApp message times are whole seconds on
+  WhatsApp's clock, while `last_outbound_at` is our server time at ack (after the send). A customer
+  answering within a second looked "older" than our message, so "Lead replied" never fired.
+  *Fix (stage 3):* a message up to 60 s older than our ack still counts; one clearly written before
+  our send (offline catch-up) does not. Test: `automationEngine.test.ts` "a fast reply…".
+* **N10. Manual enroll was blocked while a lead only waited for a reply.** The lead page hid the
+  enroll form for any `active` enrollment. *Fix (stage 3):* waiting enrollments are shown as such
+  and a new enroll supersedes them (server already did).
+* Noted, not changed: `enrollLeadInSequence` itself ignores `automation_paused`; manual enroll from
+  the UI still works on a paused lead. Rules check it.
+
+### Behaviour changes to know
+* With a "no reply" rule on a sequence, its finished enrollments stay **active** until the wait
+  ends or the lead replies; a manual enroll replaces such a waiting enrollment.
+* Welcome messages go ahead of older drip messages but count toward the daily cap.
+* Imports never trigger "new lead" rules unless the box is ticked.
+* Turning a sequence off (or deleting it) turns off rules that use it ("Needs attention").
+
+### Tests
+* Vitest: 27 files, 228 passed, 1 skipped (was 188). libSQL: 227 passed, 2 skipped. New:
+  `tests/automationEngine.test.ts` (29), `tests/automationApi.test.ts` (11); `db.test.ts`
+  (12 migrations).
+* `npm run typecheck`, `npm run build`: clean.
+* Fake-WhatsApp e2e: 32 PASS, 0 FAIL, 0 findings. New section 10 (coaching story): Welcome on a new
+  WhatsApp enquiry; first message not a reply; STOP-first lead never welcomed; demo invite waits,
+  no reply → Waiting + Fee reminder delivered; reply → Contacted, no Fee reminder; `/status` counts.
+* UI smoke (headless Chrome, 2,000 seeded leads): Automations page end to end, backfill of 1,840
+  leads, backlog warning, bulk "Move only" runs no rule, import checkbox, sequence strip.
 
 ## 2026-12-03: personalisation fix (D2C brand complaint), N3 merge, N6
 

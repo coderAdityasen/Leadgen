@@ -35,6 +35,14 @@ export function ImportLeadsModal({
   const [preview, setPreview] = useState<ImportResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Automation rules: imported (often old) leads skip "new lead" rules unless this is ticked.
+  const [newLeadRules, setNewLeadRules] = useState<string[]>([]);
+  const [runNewLeadRules, setRunNewLeadRules] = useState(false);
+  useEffect(() => {
+    apiRequest<{ items: { name: string; enabled: boolean; trigger: { type: string } }[] }>("/api/v1/automation-rules")
+      .then((r) => setNewLeadRules(r.items.filter((x) => x.enabled && x.trigger.type === "lead_created").map((x) => x.name)))
+      .catch(() => {});
+  }, []);
   const closeRef = useRef(onClose);
   closeRef.current = onClose;
 
@@ -53,7 +61,7 @@ export function ImportLeadsModal({
     try {
       const res = await apiRequest<ImportResult>("/api/v1/leads/import", {
         method: "POST",
-        body: JSON.stringify({ csv, dryRun, stageId: stageId || undefined }),
+        body: JSON.stringify({ csv, dryRun, stageId: stageId || undefined, runNewLeadRules: !dryRun && runNewLeadRules && newLeadRules.length > 0 }),
       });
       if (dryRun) setPreview(res);
       else onImported(res.created);
@@ -105,6 +113,17 @@ export function ImportLeadsModal({
               ))}
             </select>
           </label>
+          {newLeadRules.length > 0 && (
+            <label className="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-300">
+              <input type="checkbox" className="mt-0.5" checked={runNewLeadRules} onChange={(e) => setRunNewLeadRules(e.target.checked)} />
+              <span>
+                <span className="font-semibold">Run new-lead rules for these leads</span>
+                <span className="block text-xs text-slate-500">
+                  Off: imported leads don’t get “{newLeadRules[0]}”{newLeadRules.length > 1 ? ` or ${newLeadRules.length - 1} other rule${newLeadRules.length > 2 ? "s" : ""}` : ""}. Turn on only for fresh enquiries.
+                </span>
+              </span>
+            </label>
+          )}
           {preview && (
             <div className="rounded-lg border border-slate-200 p-3 text-sm dark:border-slate-700">
               <p className="m-0 font-semibold">{fileName}: {preview.total} rows</p>
