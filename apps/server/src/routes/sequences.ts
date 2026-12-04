@@ -8,7 +8,21 @@ import {
   type DeskPolicy,
 } from "../policy.js";
 
-import { invalidTemplateToken, renderTemplate, type NameSource } from "../template.js";
+import { invalidTemplateToken, renderTemplate, unfilledPlaceholders, type NameSource } from "../template.js";
+
+/** Step as the API returns it; `placeholders` lists "[…]" fill-ins still in the text (N14). */
+function stepToApi(s: { id: string; position: number; delay_seconds: number; body: string }) {
+  return { id: s.id, position: s.position, delaySeconds: s.delay_seconds, body: s.body, placeholders: unfilledPlaceholders(s.body) };
+}
+
+function placeholderWarnings(steps: { position: number; body: string }[]): string[] {
+  const out: string[] = [];
+  for (const st of steps) {
+    const p = unfilledPlaceholders(st.body);
+    if (p.length) out.push(`Step ${st.position + 1} still has ${p.join(", ")}: customers will receive this text exactly as written. Replace it with the real value before leads reach this step.`);
+  }
+  return out;
+}
 
 function validatePlaceholder(body: string): boolean {
   return invalidTemplateToken(body) === null;
@@ -101,12 +115,8 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: seq.name,
       enabled: Boolean(seq.enabled),
       noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
-      steps: steps.map((s) => ({
-        id: s.id,
-        position: s.position,
-        delaySeconds: s.delay_seconds,
-        body: s.body,
-      })),
+      steps: steps.map(stepToApi),
+      warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),
       updatedAt: new Date(seq.updated_at).toISOString(),
     });
@@ -161,12 +171,8 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: newName,
       enabled: Boolean(newEnabled),
       noReplyWaitHours: newWait,
-      steps: steps.map((s) => ({
-        id: s.id,
-        position: s.position,
-        delaySeconds: s.delay_seconds,
-        body: s.body,
-      })),
+      steps: steps.map(stepToApi),
+      warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),
       updatedAt: new Date(now).toISOString(),
     });
@@ -243,13 +249,6 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    // Replaces steps only when sequence has zero enrollments in any status
-    const enrollmentCount = await db.prepare("SELECT COUNT(*) as c FROM sequence_enrollment WHERE sequence_id = ?").get(sequenceId) as { c: number };
-    if (enrollmentCount.c > 0) {
-      return reply.code(409).send({
-        error: { code: "steps_in_use", message: "Cannot modify steps of a sequence that has enrollments.", details: {} },
-      });
-    }
 
     for (let i = 0; i < body.steps.length; i++) {
       const step = body.steps[i]!;
@@ -271,20 +270,77 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const now = Date.now();
-    await db.transaction(async () => {
-      await db.prepare("DELETE FROM sequence_step WHERE sequence_id = ?").run(sequenceId);
+    const newSteps = body.steps.map((st, i) => ({ position: i, delay: Math.floor(st.delaySeconds), body: st.body.trim() }));
+    const enrollmentCount = await db.prepare("SELECT COUNT(*) as c FROM sequence_enrollment WHERE sequence_id = ?").get(sequenceId) as { c: number };
+    const inUse = enrollmentCount.c > 0;
+    let requeued = 0;
 
-      for (let i = 0; i < body.steps!.length; i++) {
-        const step = body.steps![i]!;
-        const stepId = generateUlid("stp");
-        await db.prepare(`
-          INSERT INTO sequence_step (id, sequence_id, position, delay_seconds, body)
-          VALUES (?, ?, ?, ?, ?)
-        `).run(stepId, sequenceId, i, Math.floor(step.delaySeconds), step.body.trim());
+    if (!inUse) {
+      // Nobody has used it yet: replace the steps outright.
+      await db.transaction(async () => {
+        await db.prepare("DELETE FROM sequence_step WHERE sequence_id = ?").run(sequenceId);
+        for (const st of newSteps) {
+          await db.prepare(`
+            INSERT INTO sequence_step (id, sequence_id, position, delay_seconds, body)
+            VALUES (?, ?, ?, ?, ?)
+          `).run(generateUlid("stp"), sequenceId, st.position, st.delay, st.body);
+        }
+        await db.prepare("UPDATE sequence SET updated_at = ? WHERE id = ?").run(now, sequenceId);
+      });
+    } else {
+      // Leads are in it (bug N12: a typo or a "[price]" fill-in used to be locked in forever).
+      // Steps keep their ids, so enrollments and sent history stay valid: text and timing are
+      // edited in place, steps can be added at the end, and a removed step must not have been
+      // reached by anyone. Unsent queued messages of an edited step get the new text.
+      const existing = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? ORDER BY position ASC").all(sequenceId) as
+        { id: string; position: number; delay_seconds: number; body: string }[];
+      const removed = existing.filter((st) => st.position >= newSteps.length);
+      if (removed.length) {
+        const ids = removed.map((st) => st.id);
+        const marks = ids.map(() => "?").join(",");
+        const refs = await db.prepare(`
+          SELECT (SELECT COUNT(*) FROM sequence_enrollment WHERE current_step_id IN (${marks}))
+               + (SELECT COUNT(*) FROM outbound_queue WHERE step_id IN (${marks})) AS n
+        `).get(...ids, ...ids) as { n: number };
+        if (Number(refs.n) > 0) {
+          return reply.code(409).send({
+            error: {
+              code: "steps_in_use",
+              message: `Leads have already reached step ${removed[0]!.position + 1}${removed.length > 1 ? " or later" : ""}, so it can't be removed. You can still change the text and timing of every step, or add steps at the end. To retire a whole sequence, turn it off.`,
+              details: { removablePositionsFrom: newSteps.length },
+            },
+          });
+        }
       }
-
-      await db.prepare("UPDATE sequence SET updated_at = ? WHERE id = ?").run(now, sequenceId);
-    });
+      const policy = await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as DeskPolicy;
+      await db.transaction(async () => {
+        for (const st of removed) await db.prepare("DELETE FROM sequence_step WHERE id = ?").run(st.id);
+        for (const st of newSteps) {
+          const old = existing[st.position];
+          if (!old) {
+            await db.prepare(`
+              INSERT INTO sequence_step (id, sequence_id, position, delay_seconds, body)
+              VALUES (?, ?, ?, ?, ?)
+            `).run(generateUlid("stp"), sequenceId, st.position, st.delay, st.body);
+            continue;
+          }
+          if (old.body === st.body && old.delay_seconds === st.delay) continue;
+          await db.prepare("UPDATE sequence_step SET delay_seconds = ?, body = ? WHERE id = ?").run(st.delay, st.body, old.id);
+          if (old.body !== st.body) {
+            const pending = await db.prepare(`
+              SELECT q.id, l.display_name, l.name_is_placeholder FROM outbound_queue q JOIN lead l ON l.id = q.lead_id
+              WHERE q.step_id = ? AND q.status IN ('queued', 'needs_approval')
+            `).all(old.id) as { id: string; display_name: string; name_is_placeholder: number }[];
+            for (const q of pending) {
+              await db.prepare("UPDATE outbound_queue SET body = ? WHERE id = ? AND status IN ('queued', 'needs_approval')")
+                .run(renderStepBody(st.body, q, policy.name_fallback), q.id);
+              requeued++;
+            }
+          }
+        }
+        await db.prepare("UPDATE sequence SET updated_at = ? WHERE id = ?").run(now, sequenceId);
+      });
+    }
 
     const updatedSteps = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? ORDER BY position ASC").all(sequenceId) as any[];
 
@@ -293,12 +349,10 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: seq.name,
       enabled: Boolean(seq.enabled),
       noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
-      steps: updatedSteps.map((s) => ({
-        id: s.id,
-        position: s.position,
-        delaySeconds: s.delay_seconds,
-        body: s.body,
-      })),
+      steps: updatedSteps.map(stepToApi),
+      inUse,
+      updatedQueuedMessages: requeued,
+      warnings: placeholderWarnings(updatedSteps),
       createdAt: new Date(seq.created_at).toISOString(),
       updatedAt: new Date(now).toISOString(),
     });

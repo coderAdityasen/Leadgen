@@ -2,6 +2,7 @@
  * Automation rules: parse a rule from an API body, validate it (errors block a save, warnings
  * don't), and store it. Used by routes/automation.ts and the tests.
  */
+import { unfilledPlaceholders } from "./template.js";
 import { generateUlid } from "@leaddesk/shared";
 import type { Db } from "./db.js";
 import {
@@ -162,6 +163,14 @@ export async function validateRule(db: Db, draft: RuleDraft, selfId?: string, no
     if (!q) errors.push("The sequence to start no longer exists.");
     else if (!q.enabled) errors.push(`“${q.name}” is turned off. Turn it on first.`);
     else if (q.steps === 0) errors.push(`“${q.name}” has no steps yet.`);
+    else if (draft.enabled) {
+      // N14: an enabled rule would start sending "[price list]"-style fill-ins to customers.
+      const bodies = (await db.prepare("SELECT position, body FROM sequence_step WHERE sequence_id = ? ORDER BY position").all(q.id)) as { position: number; body: string }[];
+      const withFillIns = bodies.filter((b) => unfilledPlaceholders(b.body).length > 0).map((b) => b.position + 1);
+      if (withFillIns.length) {
+        warnings.push(`“${q.name}” still has [fill-in] text in step ${withFillIns.join(", ")}. Leads will receive it exactly as written; replace it before turning this rule on.`);
+      }
+    }
   }
   if (draft.triggerType === "stage_entered" && draft.moveStageId && draft.moveStageId === draft.triggerStageId) {
     errors.push("A rule for “enters this stage” cannot move the lead into the same stage (it would trigger itself).");

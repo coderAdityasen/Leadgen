@@ -184,17 +184,29 @@ describe("Follow-up sequences and step advancement (PR 10)", () => {
     expect(outRows[0].status).toBe("queued");
     expect(outRows[0].idempotency_key).toBe(`seq:${enr.id}:${outRows[0].step_id}`);
 
-    // Verify steps_in_use 409
+    // In use (N12): text edits and removing a step nobody reached are allowed; the queued
+    // step-0 message gets the new text. A step a lead has reached cannot be removed.
     const stepChangeRes = await app.inject({
       method: "PUT",
       url: `/api/v1/sequences/${seq.id}/steps`,
       headers: operatorHeaders,
       payload: {
-        steps: [{ delaySeconds: 0, body: "New step" }],
+        steps: [{ delaySeconds: 0, body: "New step for {{first_name}}" }],
       },
     });
-    expect(stepChangeRes.statusCode).toBe(409);
-    expect(JSON.parse(stepChangeRes.body).error.code).toBe("steps_in_use");
+    expect(stepChangeRes.statusCode).toBe(200);
+    expect(stepChangeRes.json()).toMatchObject({ inUse: true, updatedQueuedMessages: 1 });
+    expect(stepChangeRes.json().steps[0].id).toBe(outRows[0].step_id);
+    const requeued = await db.prepare("SELECT body FROM outbound_queue WHERE id = ?").get(outRows[0].id) as { body: string };
+    expect(requeued.body).toBe("New step for Alice");
+
+    const removeReached = await app.inject({
+      method: "PUT",
+      url: `/api/v1/sequences/${seq.id}/steps`,
+      headers: operatorHeaders,
+      payload: { steps: [] },
+    });
+    expect(removeReached.statusCode).toBe(400);
   });
 
   it("3. One active enrollment per lead rule", async () => {
