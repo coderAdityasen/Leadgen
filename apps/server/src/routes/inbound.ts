@@ -321,7 +321,9 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       }
       // Automation: replied_at on the enrollment, close a no-reply wait, lead_replied event.
       // Uses the timestamps from before this message moves last_inbound_at forward.
-      if (!resolved.created) {
+      // A STOP is not a "reply": it must not fire "replied" rules (e.g. move to Interested / Hot,
+      // bug N15). The opt-out already stopped the lead's sequence and cancelled its queue.
+      if (!resolved.created && ruleOutcome !== "opted_out") {
         await onCustomerMessage(db, {
           id: leadId,
           last_inbound_at: resolved.leadRow?.last_inbound_at ?? null,
