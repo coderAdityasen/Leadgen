@@ -128,6 +128,30 @@ export const statusRoutes: FastifyPluginAsync = async (app) => {
       aiHourlyCap: policy?.ai_hourly_cap ?? 30,
     };
 
+    // 5b. Automation rules + automated backlog. The backlog warning fires when the automated
+    // messages already queued for the next 3 days need more than 3 days of the daily cap to send
+    // (e.g. a big "Apply to existing leads" or bulk enroll); it is shown with or without rules.
+    const ruleRow = (await db
+      .prepare("SELECT SUM(CASE WHEN enabled = 1 THEN 1 ELSE 0 END) AS active, COUNT(*) AS total FROM automation_rule")
+      .get()) as { active: number | null; total: number };
+    const actionsRow = (await db
+      .prepare("SELECT COUNT(*) AS n FROM automation_run WHERE outcome = 'applied' AND created_at > ?")
+      .get(now - 86400_000)) as { n: number };
+    const backlogRow = (await db
+      .prepare("SELECT COUNT(*) AS n FROM outbound_queue WHERE status = 'queued' AND kind IN ('sequence', 'ai_reply') AND due_at <= ?")
+      .get(now + 3 * 86400_000)) as { n: number };
+    const automatedCap = policy?.daily_automated_cap ?? 80;
+    const queuedAutomated = Number(backlogRow?.n ?? 0);
+    const automation = {
+      activeRules: Number(ruleRow?.active ?? 0),
+      totalRules: Number(ruleRow?.total ?? 0),
+      paused: Boolean((policy as { automation_rules_paused?: number } | undefined)?.automation_rules_paused),
+      actionsLast24h: Number(actionsRow?.n ?? 0),
+      queuedAutomated,
+      backlogDays: automatedCap > 0 ? Math.ceil(queuedAutomated / automatedCap) : null,
+      backlogWarning: automatedCap > 0 && queuedAutomated > 3 * automatedCap,
+    };
+
     // 6. AI metrics
     const aiSettings = await db
       .prepare("SELECT api_key_ciphertext FROM ai_settings WHERE id = 1")
@@ -219,6 +243,7 @@ export const statusRoutes: FastifyPluginAsync = async (app) => {
       sender: senderObj,
       queue,
       caps,
+      automation,
       ai,
       killSwitch,
       red,

@@ -24,7 +24,9 @@ import { SESSION_COOKIE, sha256 } from "./auth.js";
 import { canonicalizeCrockford } from "./routes/pairing.js";
 import { billingRoutes } from "./routes/billing.js";
 import { adminRoutes } from "./routes/admin.js";
+import { automationRoutes } from "./routes/automation.js";
 import { sweepExpiredQueueRows } from "./sweeper.js";
+import { automationTick } from "./automation.js";
 import { performDbBackup } from "./backup.js";
 import { healthRoute } from "./routes/health.js";
 import { sessionRoutes } from "./routes/session.js";
@@ -173,6 +175,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   await app.register(leadsRoutes, { prefix: "/api/v1" });
   await app.register(bulkRoutes, { prefix: "/api/v1" });
   await app.register(sourcesRoutes, { prefix: "/api/v1" });
+  await app.register(automationRoutes, { prefix: "/api/v1" });
   await app.register(policyRoutes, { prefix: "/api/v1" });
   await app.register(extensionOutboundRoutes, { prefix: "/api/v1" });
   await app.register(outboundRoutes, { prefix: "/api/v1" });
@@ -314,6 +317,8 @@ async function runSweeps(tenants: TenantRegistry) {
     for (const { db } of await tenants.all()) {
       try {
         await sweepExpiredQueueRows(db);
+        // Automation rules: close due no-reply waits, process leftover events, prune old ones.
+        await automationTick(db, now).catch(() => {});
         // Prune bookkeeping that only grows: consumed/expired pairing codes and old sessions.
         await db.prepare("DELETE FROM pairing_code WHERE expires_at < ?").run(now - 24 * 3600_000);
         await db

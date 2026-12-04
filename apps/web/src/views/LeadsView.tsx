@@ -115,6 +115,19 @@ export function LeadsView() {
   const { navigate } = useRouter();
   const isMobile = useMediaQuery("(max-width: 767px)");
   const { toasts, push: toast, dismiss } = useToasts();
+  // Enabled "enters a stage" rules, so moves can say what will run (automation rules, stage 3).
+  const stageRulesRef = useRef<{ id: string; name: string; stageId: string }[]>([]);
+  const [bulkMoveAsk, setBulkMoveAsk] = useState<{ stageId: string; rules: string[] } | null>(null);
+  useEffect(() => {
+    apiRequest<{ items: { id: string; name: string; enabled: boolean; trigger: { type: string; stageId?: string | null } }[] }>("/api/v1/automation-rules")
+      .then((r) => {
+        stageRulesRef.current = r.items
+          .filter((x) => x.enabled && x.trigger.type === "stage_entered" && x.trigger.stageId)
+          .map((x) => ({ id: x.id, name: x.name, stageId: x.trigger.stageId as string }));
+      })
+      .catch(() => {});
+  }, []);
+  const rulesForStage = (stageId: string) => stageRulesRef.current.filter((r) => r.stageId === stageId).map((r) => r.name);
 
   const [operatorName, setOperatorName] = useState("");
   const [board, setBoard] = useState<BoardResponse | null>(null);
@@ -331,7 +344,11 @@ export function LeadsView() {
         try {
           await apiRequest(`/api/v1/leads/${lead.id}`, { method: "PATCH", body: JSON.stringify(changes) });
           if (changes.stageId) {
-            toast("success", `${lead.displayName} moved to ${stageName(changes.stageId)}.`);
+            const ruleNames = stageRulesRef.current.filter((r) => r.stageId === changes.stageId).map((r) => r.name);
+            toast(
+              "success",
+              `${lead.displayName} moved to ${stageName(changes.stageId)}.${ruleNames.length ? ` Rule “${ruleNames[0]}” will run.` : ""}`
+            );
             void loadBoard(true);
           }
           return true;
@@ -807,7 +824,10 @@ export function LeadsView() {
               aria-label="Move selected leads to stage"
               onChange={(e) => {
                 const id = e.target.value;
-                if (id) void bulkPatch(`Moved to ${stageName(id)}`, { stageId: id });
+                if (!id) return;
+                const ruleNames = rulesForStage(id);
+                if (ruleNames.length > 0) setBulkMoveAsk({ stageId: id, rules: ruleNames });
+                else void bulkPatch(`Moved to ${stageName(id)}`, { stageId: id });
               }}
             >
               <option value="">Move to stage…</option>
@@ -867,6 +887,44 @@ export function LeadsView() {
       )}
 
       <ToastStack toasts={toasts} onDismiss={dismiss} />
+      {bulkMoveAsk && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/40 p-4" role="dialog" aria-modal="true" aria-label="Run automation rules?">
+          <div className="w-full max-w-md rounded-xl bg-white dark:bg-slate-900 p-6 shadow-xl space-y-4">
+            <h2 className="m-0 text-lg font-bold">
+              Move {selectedCount} lead{selectedCount === 1 ? "" : "s"} to {stageName(bulkMoveAsk.stageId)}?
+            </h2>
+            <p className="m-0 text-sm text-slate-600 dark:text-slate-300">
+              The rule “{bulkMoveAsk.rules[0]}”{bulkMoveAsk.rules.length > 1 ? ` (and ${bulkMoveAsk.rules.length - 1} more)` : ""} runs when a lead enters this stage.
+              Run it for these leads too? Any messages it starts still follow quiet hours and the daily limit.
+            </p>
+            <div className="flex flex-wrap justify-end gap-2">
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setBulkMoveAsk(null)}>Cancel</button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const id = bulkMoveAsk.stageId;
+                  setBulkMoveAsk(null);
+                  void runBulk(`Moved to ${stageName(id)}`, { action: "patch", patch: { stageId: id }, runAutomations: false });
+                }}
+              >
+                Move only
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => {
+                  const id = bulkMoveAsk.stageId;
+                  setBulkMoveAsk(null);
+                  void bulkPatch(`Moved to ${stageName(id)}`, { stageId: id });
+                }}
+              >
+                Move and run rules
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </BoardContext.Provider>
   );
 }

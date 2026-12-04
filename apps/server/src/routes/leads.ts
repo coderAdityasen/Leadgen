@@ -6,6 +6,7 @@ import { checkContactFields, checkSourceFields, getBoard, parseBoardFilter, upda
 import { tagsFor } from "../leadSource.js";
 import { invalidTemplateToken } from "../template.js";
 import { mergeLeads } from "../merge.js";
+import { emitAutomationEvent, scheduleDrain, type Origin } from "../automation.js";
 
 function validatePlaceholder(body: string): void {
   if (invalidTemplateToken(body) !== null) {
@@ -256,8 +257,8 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
 
     await db.transaction(async () => {
       await db.prepare(`
-        INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message, archived_at, created_at, updated_at, stage_changed_at)
-        VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?)
+        INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message, archived_at, created_at, updated_at, stage_changed_at, created_via)
+        VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, 'manual')
       `).run(leadId, displayName, notes, stageId, now, now, now);
       if (body.email !== undefined || body.company !== undefined) {
         await updateLead(db, leadId, { email: body.email ?? null, company: body.company ?? null });
@@ -273,7 +274,9 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
           VALUES (?, ?, ?, NULL, NULL, 1, ?)
         `).run(phoneId, leadId, normalizedPhone, now);
       }
+      await emitAutomationEvent(db, { type: "lead_created", leadId, origin: "manual" }, now);
     });
+    scheduleDrain(db);
 
     const lead = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as LeadRow;
     const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ?").all(leadId) as PhoneRow[];
@@ -327,9 +330,22 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
   app.post("/leads/:leadId/dismiss-duplicate", async (request, reply) => {
     await requireOperatorSession(request, reply);
     const { leadId } = request.params as { leadId: string };
-    const r = await app.db.prepare("UPDATE lead SET possible_duplicate_of = NULL, updated_at = ? WHERE id = ?").run(Date.now(), leadId);
+    const db = app.db;
+    const now = Date.now();
+    const r = await db.prepare("UPDATE lead SET possible_duplicate_of = NULL, updated_at = ? WHERE id = ?").run(now, leadId);
     if (!(r as { changes?: number }).changes) {
       return reply.code(404).send({ error: { code: "not_found", message: "Lead not found.", details: {} } });
+    }
+    // A "new lead" rule skipped this lead as a possible duplicate: now that it is a different
+    // person, give the new-lead rules another go. (Merge never does this.)
+    const skippedAsDup = await db
+      .prepare("SELECT 1 AS x FROM automation_run WHERE lead_id = ? AND outcome = 'skipped' AND skip_reason = 'possible_duplicate' LIMIT 1")
+      .get(leadId);
+    if (skippedAsDup) {
+      const lead = await db.prepare("SELECT created_via FROM lead WHERE id = ?").get(leadId) as { created_via: string | null } | undefined;
+      const origin = (lead?.created_via ?? "manual") as Origin;
+      await emitAutomationEvent(db, { type: "lead_created", leadId, origin }, now);
+      scheduleDrain(db);
     }
     return reply.code(204).send();
   });
@@ -347,7 +363,9 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const result = await updateLead(db, leadId, request.body);
+    const runAutomations = (request.body as { runAutomations?: unknown } | null)?.runAutomations !== false;
+    const result = await updateLead(db, leadId, request.body, { origin: "manual", runAutomations });
+    scheduleDrain(db);
     if (!result.ok) {
       return reply.code(result.status).send({
         error: { code: result.code, message: result.message, details: {} },

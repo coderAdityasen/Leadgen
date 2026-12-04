@@ -11,6 +11,7 @@ import { StagesView } from "./views/StagesView.js";
 import { RepliesView } from "./views/RepliesView.js";
 import { SettingsView } from "./views/SettingsView.js";
 import { SourcesView } from "./views/SourcesView.js";
+import { AutomationsView } from "./views/AutomationsView.js";
 import { QueueView } from "./views/QueueView.js";
 import { ConnectionView } from "./views/ConnectionView.js";
 import { SequencesView } from "./views/SequencesView.js";
@@ -204,6 +205,9 @@ function MainLayout({ children }: { children: React.ReactNode }) {
           <Link href="/sequences">
             <span>⚡</span> Sequences
           </Link>
+          <Link href="/automations">
+            <span>🔁</span> Automations
+          </Link>
           <Link href="/log">
             <span>📜</span> Message Log
           </Link>
@@ -324,6 +328,10 @@ function RouteSwitch() {
 
   if (path === "/connection") {
     return <ConnectionView />;
+  }
+
+  if (path === "/automations") {
+    return <AutomationsView />;
   }
 
   if (path === "/log") {

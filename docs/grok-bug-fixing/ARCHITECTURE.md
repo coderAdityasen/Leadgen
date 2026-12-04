@@ -146,11 +146,26 @@ Reports → Sources table.
   `lead.possible_duplicate_of` (migration `010`). P3 scoping must include the merge route
   (owner only, or both leads assigned to the agent).
 
+## Automation rules (done, 2026-12-03)
+
+Full design and as-built notes: `AUTOMATION.md`.
+
+* **Outbox:** hooks in `crm.updateLead`, `createLeadFromContact`, `POST /leads`, inbound, import
+  (opt-in) and the no-reply sweep write `automation_event` rows in the same transaction as the
+  change, only when an enabled rule listens. `scheduleDrain` processes them after the request;
+  `automationTick` (60 s sweep) closes due no-reply waits, drains leftovers and prunes.
+* **Planner** (`planActions`, pure): first matching rule wins; guards; move and/or enroll through
+  the existing `updateLead` / `enrollLeadInSequence` (quiet hours, caps, opt-out unchanged).
+* **Queue:** `claim_priority` overrides the kind lane; only the Welcome first step uses it (2).
+* **Reply detection:** `onCustomerMessage` (60 s clock tolerance, N9) marks `replied_at`, ends a
+  waiting enrollment and emits "lead replied" when the customer answers our last message.
+* **P3 (agents) must scope:** rules are owner-only; the run log and backfill touch all leads.
+
 ## Test plan
 
 | Layer | How |
 |---|---|
-| Pure helpers | Vitest (`optOut`, `inboundGate`, phone/name helpers, import parser) |
+| Pure helpers | Vitest (`optOut`, `inboundGate`, phone/name helpers, import parser, automation planner / cycle check) |
 | Routes + SQL | Vitest with in-memory SQLite through `buildApp` + `app.inject` |
 | libSQL | `npm run test:libsql` (same suite against the libSQL engine) |
 | Types / build | `npm run typecheck`, `npm run build` |

@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { requireExtensionDevice, sha256 } from "../auth.js";
 import { claimNext, type OutboundQueueRow } from "../queue.js";
+import { sequenceHasNoReplyRule } from "../automation.js";
 import { generateUlid } from "@leaddesk/shared";
 import { quietHoursCover, nextOpenMinute, type DeskPolicy } from "../policy.js";
 import { recipientWidMatches } from "../recipient.js";
@@ -124,6 +125,12 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
         WHERE id = ?
       `).run(now, waMessageId, toJid, outboundId);
 
+      // The lead was messaged now. Before, only a fromMe echo moved last_outbound_at, so
+      // "replied after our last message" (lead_replied) could miss LeadDesk's own sends.
+      if (row.lead_id) {
+        await db.prepare("UPDATE lead SET last_outbound_at = MAX(COALESCE(last_outbound_at, 0), ?) WHERE id = ?").run(now, row.lead_id);
+      }
+
       if (row.phone_id) {
         const lid = toJid.endsWith("@lid") ? toJid : null;
         const phoneWid = phoneJid?.endsWith("@c.us") || phoneJid?.endsWith("@s.whatsapp.net")
@@ -231,8 +238,16 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
                 }
               }
             } else {
-              // Last step completed
-              await db.prepare("UPDATE sequence_enrollment SET status = 'completed', stopped_at = ? WHERE id = ?").run(now, enr.id);
+              // Last step sent. When a "finished with no reply" rule watches this sequence, the
+              // enrollment stays active through the wait window (closed later by the sweep as
+              // no_reply, by a reply, or superseded by a new enrollment). Otherwise it completes now.
+              const seqRow = await db.prepare("SELECT no_reply_wait_hours FROM sequence WHERE id = ?").get(enr.sequence_id) as { no_reply_wait_hours: number } | undefined;
+              if (enr.replied_at == null && (await sequenceHasNoReplyRule(db, enr.sequence_id))) {
+                const waitMs = (seqRow?.no_reply_wait_hours ?? 48) * 3600_000;
+                await db.prepare("UPDATE sequence_enrollment SET last_step_sent_at = ?, no_reply_due_at = ? WHERE id = ?").run(now, now + waitMs, enr.id);
+              } else {
+                await db.prepare("UPDATE sequence_enrollment SET status = 'completed', stopped_at = ?, last_step_sent_at = ? WHERE id = ?").run(now, now, enr.id);
+              }
             }
           }
         }

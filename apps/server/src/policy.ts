@@ -1,4 +1,5 @@
 export interface DeskPolicy {
+  automation_rules_paused?: number;
   id: number;
   quiet_hours_enabled: number;
   quiet_start: string; // "HH:MM"

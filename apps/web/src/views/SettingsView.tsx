@@ -14,6 +14,7 @@ interface PolicyData {
   optOutKeywords: string[];
   optInKeywords: string[];
   stopSequenceOnReply: boolean;
+  automationRulesPaused?: boolean;
   defaultInboundSource?: string | null;
   nameFallback?: string;
   sendingKillSwitch: boolean;
@@ -302,6 +303,21 @@ export function SettingsView() {
               <span className="font-bold block">Stop the sequence when the customer replies</span>
               <span className="text-xs text-slate-500 dark:text-slate-400">
                 A human should answer a reply; the drip will not keep sending over the conversation.
+              </span>
+            </span>
+          </label>
+          <label className="flex items-start gap-3 cursor-pointer text-sm">
+            <input
+              type="checkbox"
+              checked={Boolean(policy.automationRulesPaused)}
+              onChange={(e) => setPolicy({ ...policy, automationRulesPaused: e.target.checked })}
+              className="w-4 h-4 rounded mt-0.5"
+            />
+            <span>
+              <span className="font-bold block">Pause all automation rules</span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                Rules on the Automations page stop starting sequences and moving stages. What happens while paused is not
+                replayed later. Messages already queued still send.
               </span>
             </span>
           </label>

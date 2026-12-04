@@ -10,6 +10,7 @@ import { requireOperatorSession } from "../auth.js";
 import type { Db } from "../db.js";
 import { cancelActiveEnrollment, idsMatching, parseBoardFilter, updateLead } from "../crm.js";
 import { enrollLeadInSequence } from "./sequences.js";
+import { emitAutomationEvent, scheduleDrain } from "../automation.js";
 import { parseAndNormalizePhone } from "../phone.js";
 import { csvToImportRows, type ImportRow } from "../csv.js";
 import { canonicalSource, ensureSourceOption, normalizeTags, setLeadTags, splitTagText } from "../leadSource.js";
@@ -56,7 +57,9 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       action?: unknown;
       patch?: unknown;
       sequenceId?: unknown;
+      runAutomations?: unknown;
     };
+    const runAutomations = body.runAutomations !== false;
     const action = body.action as BulkAction;
     if (!ACTIONS.includes(action)) return reply.code(400).send(bad(`action must be one of ${ACTIONS.join(", ")}.`));
     if (action === "patch" && (!body.patch || typeof body.patch !== "object" || Array.isArray(body.patch))) {
@@ -109,7 +112,7 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       await db.transaction(async () => {
         for (const id of chunk) {
           if (action === "patch") {
-            const r = await updateLead(db, id, body.patch);
+            const r = await updateLead(db, id, body.patch, { origin: "bulk", runAutomations });
             if (r.ok) changed++;
             else skip(id, r.code);
           } else if (action === "archive") {
@@ -128,13 +131,16 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    scheduleDrain(db);
     return reply.code(200).send({ matched: ids.length, changed, skippedCount, skipped });
   });
 
   app.post("/leads/import", { bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
     const operator = await requireOperatorSession(request, reply);
     const db = app.db;
-    const body = (request.body ?? {}) as { csv?: unknown; rows?: unknown; dryRun?: unknown; stageId?: unknown };
+    const body = (request.body ?? {}) as { csv?: unknown; rows?: unknown; dryRun?: unknown; stageId?: unknown; runNewLeadRules?: unknown };
+    // Old leads from a spreadsheet should not all get a Welcome: new-lead rules are opt-in here.
+    const runNewLeadRules = body.runNewLeadRules === true;
 
     let rows: ImportRow[];
     let unknownColumns: string[] = [];
@@ -277,20 +283,22 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
             await db.prepare(`
               INSERT INTO lead (id, display_name, notes, stage_id, ai_enabled, require_approval, automation_paused, do_not_message,
                                 archived_at, created_at, updated_at, stage_changed_at, email, company, name_is_placeholder,
-                                source, campaign)
-              VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?)
+                                source, campaign, created_via)
+              VALUES (?, ?, ?, ?, 0, 0, 0, 0, NULL, ?, ?, ?, ?, ?, ?, ?, ?, 'import')
             `).run(leadId, c.name ?? c.e164, c.notes, c.stageId, at, at, at, c.email, c.company, c.name ? 0 : 1, c.source, c.campaign);
             if (c.tags.length) await setLeadTags(db, leadId, c.tags);
             await db.prepare(`
               INSERT INTO phone_identity (id, lead_id, e164, wa_jid, wa_lid, is_primary, created_at)
               VALUES (?, ?, ?, NULL, NULL, 1, ?)
             `).run(generateUlid("phn"), leadId, c.e164, at);
+            if (runNewLeadRules) await emitAutomationEvent(db, { type: "lead_created", leadId, origin: "import" }, at);
             created++;
           }
         });
       }
     }
 
+    if (!dryRun && runNewLeadRules) scheduleDrain(db);
     return reply.code(200).send({
       dryRun,
       total: rows.length,

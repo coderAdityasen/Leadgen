@@ -1,6 +1,18 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api.js";
 import { generateUlid } from "@leaddesk/shared";
+import { Link } from "../router.js";
+
+/** The bits of an automation rule this page needs for "Used by rules". */
+interface RuleRef {
+  id: string;
+  name: string;
+  enabled: boolean;
+  trigger: { type: string; sequenceId?: string | null };
+  actions: { enroll?: { sequenceId: string | null } | null };
+}
+const rulesUsing = (rules: RuleRef[], seqId: string) =>
+  rules.filter((r) => r.actions.enroll?.sequenceId === seqId || (r.trigger.type === "sequence_finished_no_reply" && r.trigger.sequenceId === seqId));
 
 interface SequenceSummary {
   id: string;
@@ -21,6 +33,8 @@ interface SequenceDetail {
   id: string;
   name: string;
   enabled: boolean;
+  /** Hours after the last step before "finished with no reply" rules fire. */
+  noReplyWaitHours?: number;
   steps: SequenceStep[];
   createdAt: string;
   updatedAt: string;
@@ -35,6 +49,7 @@ interface Enrollment {
   currentStepId: string | null;
   startedAt: string;
   stoppedAt: string | null;
+  waitingForReplyUntil?: string | null;
 }
 
 interface LeadOption {
@@ -112,6 +127,9 @@ export function SequencesView() {
   const [enrollments, setEnrollments] = useState<Enrollment[]>([]);
   const [leads, setLeads] = useState<LeadOption[]>([]);
   const [loading, setLoading] = useState(true);
+  const [rules, setRules] = useState<RuleRef[]>([]);
+  const [waitDraft, setWaitDraft] = useState("48");
+  const [waitMsg, setWaitMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // View Mode: 'builder' | 'simulator'
@@ -150,6 +168,9 @@ export function SequencesView() {
         apiRequest<{ items: Enrollment[] }>("/api/v1/enrollments"),
         fetchAllLeads().catch(() => [] as LeadOption[]),
       ]);
+      apiRequest<{ items: RuleRef[] }>("/api/v1/automation-rules")
+        .then((r) => setRules(r.items))
+        .catch(() => setRules([]));
       setSequences(seqRes.items);
       setEnrollments(enrRes.items);
       setLeads(leadsRes);
@@ -171,6 +192,8 @@ export function SequencesView() {
     try {
       const detail = await apiRequest<SequenceDetail>(`/api/v1/sequences/${id}`);
       setSelectedSeq(detail);
+      setWaitDraft(String(detail.noReplyWaitHours ?? 48));
+      setWaitMsg(null);
       setStepsDraft(detail.steps.map((s, idx) => ({ ...s, position: idx })));
       setStepsError(null);
       setStepsSuccess(null);
@@ -220,6 +243,10 @@ export function SequencesView() {
   };
 
   const handleToggleEnabled = async (seqId: string, currentVal: boolean) => {
+    const using = rulesUsing(rules, seqId).filter((r) => r.enabled);
+    if (currentVal && using.length > 0 && !confirm(`Turning this sequence off also turns off ${using.length} automation rule${using.length === 1 ? "" : "s"} that use${using.length === 1 ? "s" : ""} it (${using.map((r) => r.name).join(", ")}). Continue?`)) {
+      return;
+    }
     try {
       const updated = await apiRequest<SequenceDetail>(`/api/v1/sequences/${seqId}`, {
         method: "PATCH",
@@ -231,13 +258,18 @@ export function SequencesView() {
       if (selectedSeq?.id === seqId) {
         setSelectedSeq((prev) => (prev ? { ...prev, enabled: updated.enabled } : null));
       }
+      if (using.length > 0) {
+        apiRequest<{ items: RuleRef[] }>("/api/v1/automation-rules").then((r) => setRules(r.items)).catch(() => {});
+      }
     } catch (err: unknown) {
       alert((err as { message?: string }).message || "Failed to toggle sequence");
     }
   };
 
   const handleDeleteSequence = async (seqId: string) => {
-    if (!confirm("Are you sure you want to delete this sequence?")) return;
+    const using = rulesUsing(rules, seqId);
+    const ruleNote = using.length > 0 ? ` ${using.length} automation rule${using.length === 1 ? "" : "s"} use${using.length === 1 ? "s" : ""} it and will be turned off.` : "";
+    if (!confirm(`Are you sure you want to delete this sequence?${ruleNote}`)) return;
     setError(null);
     try {
       await apiRequest(`/api/v1/sequences/${seqId}`, { method: "DELETE" });
@@ -585,6 +617,31 @@ export function SequencesView() {
                 </div>
               </div>
 
+              <SequenceRulesStrip
+                seq={selectedSeq}
+                rules={rulesUsing(rules, selectedSeq.id)}
+                waitDraft={waitDraft}
+                setWaitDraft={setWaitDraft}
+                waitMsg={waitMsg}
+                onSaveWait={async () => {
+                  const hours = Number(waitDraft);
+                  if (!Number.isInteger(hours) || hours < 1 || hours > 720) {
+                    setWaitMsg("Enter whole hours between 1 and 720.");
+                    return;
+                  }
+                  if (hours === (selectedSeq.noReplyWaitHours ?? 48)) return;
+                  try {
+                    const updated = await apiRequest<SequenceDetail>(`/api/v1/sequences/${selectedSeq.id}`, {
+                      method: "PATCH",
+                      body: JSON.stringify({ noReplyWaitHours: hours }),
+                    });
+                    setSelectedSeq((prev) => (prev ? { ...prev, noReplyWaitHours: updated.noReplyWaitHours ?? hours } : prev));
+                    setWaitMsg("Saved. Leads already waiting keep their current deadline.");
+                  } catch (err: unknown) {
+                    setWaitMsg((err as { message?: string }).message || "Could not save.");
+                  }
+                }}
+              />
               {stepsError && <div className="error-banner m-6">{stepsError}</div>}
               {stepsSuccess && (
                 <div className="badge badge-success p-3.5 m-6 block text-sm rounded-xl animate-fade-in">
@@ -1022,7 +1079,12 @@ export function SequencesView() {
                         <td className="font-bold text-sm text-slate-900 dark:text-white">{enr.sequenceName}</td>
                         <td className="font-mono text-xs text-slate-500 dark:text-slate-400">{enr.leadId}</td>
                         <td>
-                          {enr.status === "active" && (
+                          {enr.status === "active" && enr.waitingForReplyUntil && (
+                            <span className="badge badge-standby text-xs w-fit" title={`Until ${new Date(enr.waitingForReplyUntil).toLocaleString()}`}>
+                              All sent · waiting for reply
+                            </span>
+                          )}
+                          {enr.status === "active" && !enr.waitingForReplyUntil && (
                             <span className="badge badge-success text-xs flex items-center gap-1.5 w-fit">
                               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
                               Active
@@ -1153,6 +1215,69 @@ export function SequencesView() {
             </form>
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+/** "Used by rules" + the no-reply wait for one sequence (automation rules, stage 3). */
+function SequenceRulesStrip({
+  seq,
+  rules,
+  waitDraft,
+  setWaitDraft,
+  waitMsg,
+  onSaveWait,
+}: {
+  seq: SequenceDetail;
+  rules: RuleRef[];
+  waitDraft: string;
+  setWaitDraft: (v: string) => void;
+  waitMsg: string | null;
+  onSaveWait: () => void | Promise<void>;
+}) {
+  const watching = rules.some((r) => r.trigger.type === "sequence_finished_no_reply");
+  return (
+    <div className="px-6 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-x-6 gap-y-2 text-xs text-slate-600 dark:text-slate-300">
+      <label className="flex items-center gap-2 font-semibold">
+        Treat as unanswered after
+        <input
+          type="number"
+          min={1}
+          max={720}
+          aria-label="No-reply wait in hours"
+          className="crm-ctl !w-20"
+          value={waitDraft}
+          onChange={(e) => setWaitDraft(e.target.value)}
+          onBlur={() => void onSaveWait()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") void onSaveWait();
+          }}
+        />
+        hours
+      </label>
+      <span className="text-slate-500">
+        {watching
+          ? "Counted from when the last message is sent. A reply before then stops the “no reply” rule."
+          : "Only used by “finishes with no reply” rules."}
+      </span>
+      {waitMsg && <span role="status" className="text-slate-500">{waitMsg}</span>}
+      <span className="flex-1" />
+      {rules.length > 0 ? (
+        <span>
+          Used by rules:{" "}
+          {rules.map((r, i) => (
+            <span key={r.id}>
+              {i > 0 && ", "}
+              <Link href="/automations" className="font-semibold text-indigo-600 hover:underline">
+                {r.name}
+              </Link>
+              {!r.enabled && " (off)"}
+            </span>
+          ))}
+        </span>
+      ) : (
+        <span className="text-slate-400">Not used by any automation rule{seq.enabled ? "" : " · turned off"}.</span>
       )}
     </div>
   );
