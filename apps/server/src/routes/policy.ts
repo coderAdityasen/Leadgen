@@ -1,7 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { requireOperatorSession } from "../auth.js";
 import type { DeskPolicy } from "../policy.js";
-import { splitKeywords, normalizeKeywordList } from "../optOut.js";
+import { splitKeywords, normalizeKeywordList, effectiveOptOutKeywords, DEFAULT_OPT_OUT_KEYWORDS, DEFAULT_OPT_IN_KEYWORDS } from "../optOut.js";
 import { canonicalSource } from "../leadSource.js";
 import { DEFAULT_NAME_FALLBACK, normalizeNameFallback } from "../template.js";
 
@@ -23,8 +23,9 @@ function formatPolicy(row: DeskPolicy) {
     minSameLeadGapSeconds: row.min_same_lead_gap_seconds,
     aiHourlyCap: row.ai_hourly_cap,
     maxCatchupAgeSeconds: row.max_catchup_age_seconds,
-    optOutKeywords: splitKeywords(row.opt_out_keywords ?? ""),
-    optInKeywords: splitKeywords(row.opt_in_keywords ?? ""),
+    // Show what inbound handling actually uses (defaults when the stored list is missing/empty).
+    optOutKeywords: effectiveOptOutKeywords(row.opt_out_keywords),
+    optInKeywords: splitKeywords(row.opt_in_keywords ?? DEFAULT_OPT_IN_KEYWORDS.join(",")),
     stopSequenceOnReply: Boolean(row.stop_sequence_on_reply ?? 1),
     defaultInboundSource: row.default_inbound_source ?? null,
     nameFallback: row.name_fallback ?? DEFAULT_NAME_FALLBACK,
@@ -221,8 +222,8 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       sameLeadGap,
       body.aiHourlyCap ?? current.ai_hourly_cap,
       body.maxCatchupAgeSeconds ?? current.max_catchup_age_seconds,
-      optOutKeywords ?? current.opt_out_keywords ?? "",
-      optInKeywords ?? current.opt_in_keywords ?? "",
+      optOutKeywords ?? (current.opt_out_keywords || DEFAULT_OPT_OUT_KEYWORDS.join(",")),
+      optInKeywords ?? current.opt_in_keywords ?? DEFAULT_OPT_IN_KEYWORDS.join(","),
       body.stopSequenceOnReply !== undefined ? (body.stopSequenceOnReply ? 1 : 0) : (current.stop_sequence_on_reply ?? 1),
       defaultInboundSource !== undefined ? defaultInboundSource : current.default_inbound_source ?? null,
       nameFallback ?? current.name_fallback ?? DEFAULT_NAME_FALLBACK,

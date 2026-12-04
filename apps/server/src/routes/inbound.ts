@@ -299,16 +299,23 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     // STOP / opt-in keywords and "a reply stops the drip" (customer messages only).
     let ruleOutcome: InboundRuleOutcome = null;
     if (!fromMe) {
-      const rulePolicy = await db.prepare(
-        "SELECT opt_out_keywords, opt_in_keywords, stop_sequence_on_reply FROM desk_policy WHERE id = 1"
-      ).get() as { opt_out_keywords: string; opt_in_keywords: string; stop_sequence_on_reply: number } | undefined;
-      ruleOutcome = await applyInboundRules(db, {
-        leadId,
-        text: textBody,
-        waTimestampMs,
-        nowMs: now,
-        policy: rulePolicy ?? {},
-      });
+      // SELECT * (not named columns): a desk_policy column missing on this database must not
+      // turn every customer message into a 500 that is never stored (bug N11). Missing keys
+      // fall back to the defaults in applyInboundRules.
+      const rulePolicy = await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as
+        { opt_out_keywords?: string; opt_in_keywords?: string; stop_sequence_on_reply?: number } | undefined;
+      try {
+        ruleOutcome = await applyInboundRules(db, {
+          leadId,
+          text: textBody,
+          waTimestampMs,
+          nowMs: now,
+          policy: rulePolicy ?? {},
+        });
+      } catch (err) {
+        // Still store the message; the failure is logged so it can be fixed.
+        request.log.error({ err, leadId }, "desk.inbound.rules_failed");
+      }
       if (ruleOutcome) {
         leadRow = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as any;
       }
