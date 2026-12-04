@@ -25,6 +25,8 @@ export type MergeResult =
   | { ok: false; status: number; code: string; message: string };
 
 interface LeadRow {
+  follow_up_at: number | null;
+  follow_up_note: string | null;
   id: string;
   display_name: string;
   notes: string;
@@ -124,6 +126,9 @@ export async function mergeLeads(db: Db, keepId: string, otherId: string, now = 
     const notes = [keep.notes, other.notes && other.notes !== keep.notes ? `[merged from ${other.display_name}] ${other.notes}` : ""]
       .filter((n) => n && n.trim())
       .join("\n");
+    const fu = other.follow_up_at != null && (keep.follow_up_at == null || other.follow_up_at < keep.follow_up_at)
+      ? { at: other.follow_up_at, note: other.follow_up_note ?? null }
+      : { at: keep.follow_up_at ?? null, note: keep.follow_up_note ?? null };
     const dnm = keep.do_not_message || other.do_not_message ? 1 : 0;
     const dnmFrom = keep.do_not_message ? keep : other.do_not_message ? other : null;
     await db.prepare(`
@@ -132,6 +137,7 @@ export async function mergeLeads(db: Db, keepId: string, otherId: string, now = 
         email = ?, company = ?, source = ?, campaign = ?, wa_contact_name = ?,
         do_not_message = ?, do_not_message_reason = ?, do_not_message_at = ?,
         last_inbound_at = ?, last_outbound_at = ?,
+        follow_up_at = ?, follow_up_note = ?,
         possible_duplicate_of = NULL, updated_at = ?
       WHERE id = ?
     `).run(
@@ -148,6 +154,9 @@ export async function mergeLeads(db: Db, keepId: string, otherId: string, now = 
       dnmFrom ? dnmFrom.do_not_message_at : null,
       maxOrNull(keep.last_inbound_at, other.last_inbound_at),
       maxOrNull(keep.last_outbound_at, other.last_outbound_at),
+      // Follow-up: the earlier of the two, so a promised call is never lost in the merge.
+      fu.at,
+      fu.note,
       now,
       keepId
     );

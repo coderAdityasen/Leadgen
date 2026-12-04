@@ -1,3 +1,4 @@
+import { followUpLabel, fromLocalInput, quickFollowUps, toLocalInput } from "../followUp.js";
 import { useEffect, useRef, useState } from "react";
 import { runText, type RunItem } from "../automationRules.js";
 import { apiRequest } from "../api.js";
@@ -102,10 +103,76 @@ interface LeadDetail {
   possibleDuplicateOf?: string | null;
   /** Set on a lead that was merged into another one. */
   mergedInto?: string | null;
+  /** Follow-up reminder (2026-12-04): when to get back to the lead, and what about. */
+  followUpAt?: string | null;
+  followUpNote?: string | null;
   archivedAt: string | null;
   phones: PhoneItem[];
   createdAt: string;
   updatedAt: string;
+}
+
+function FollowUpCard({
+  followUpAt,
+  followUpNote,
+  onSave,
+}: {
+  followUpAt: string | null;
+  followUpNote: string | null;
+  onSave: (updates: { followUpAt: string | null; followUpNote?: string | null }) => Promise<void>;
+}) {
+  const [when, setWhen] = useState(toLocalInput(followUpAt));
+  const [note, setNote] = useState(followUpNote ?? "");
+  const [busy, setBusy] = useState(false);
+  const label = followUpLabel(followUpAt);
+  const save = async (iso: string | null, n: string = note) => {
+    setBusy(true);
+    try {
+      await onSave(iso === null ? { followUpAt: null } : { followUpAt: iso, followUpNote: n.trim() || null });
+    } finally {
+      setBusy(false);
+    }
+  };
+  const tone = label?.tone === "overdue" ? "text-rose-600 dark:text-rose-400" : label?.tone === "today" ? "text-amber-600 dark:text-amber-400" : "text-slate-600 dark:text-slate-300";
+  return (
+    <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Follow-up</h2>
+        {label && <span className={`text-sm font-bold ${tone}`}>{label.text}</span>}
+      </div>
+      {followUpAt && followUpNote && <p className="m-0 text-sm text-slate-700 dark:text-slate-300">{followUpNote}</p>}
+      <label className="flex flex-col gap-1 text-sm font-semibold">
+        When
+        <input type="datetime-local" className="crm-ctl" value={when} onChange={(e) => setWhen(e.target.value)} aria-label="Follow-up date and time" />
+      </label>
+      <label className="flex flex-col gap-1 text-sm font-semibold">
+        About
+        <input type="text" className="crm-ctl" maxLength={500} value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. After salary on 7th – test drive" />
+      </label>
+      <div className="flex flex-wrap gap-1.5">
+        {quickFollowUps().map((q) => (
+          <button key={q.label} type="button" className="btn btn-secondary btn-xs" disabled={busy} onClick={() => void save(q.iso)}>
+            {q.label}
+          </button>
+        ))}
+      </div>
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          disabled={busy || !fromLocalInput(when)}
+          onClick={() => void save(fromLocalInput(when))}
+        >
+          {followUpAt ? "Save follow-up" : "Set follow-up"}
+        </button>
+        {followUpAt && (
+          <button type="button" className="btn btn-secondary btn-sm" disabled={busy} onClick={() => void save(null)} title="Clears the reminder">
+            Done
+          </button>
+        )}
+      </div>
+    </div>
+  );
 }
 
 export function LeadDetailView({ leadId }: { leadId: string }) {
@@ -611,6 +678,14 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
               </label>
             </div>
           </div>
+
+          {/* Follow-up reminder (2026-12-04 complaint) */}
+          <FollowUpCard
+            key={`${lead.followUpAt ?? ""}|${lead.followUpNote ?? ""}`}
+            followUpAt={lead.followUpAt ?? null}
+            followUpNote={lead.followUpNote ?? null}
+            onSave={(updates) => patchLead(updates)}
+          />
 
           {/* Source & tags (grok/bug-fixing Phase 4) */}
           <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-3">

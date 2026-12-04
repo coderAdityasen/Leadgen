@@ -22,6 +22,7 @@ import { AddLeadModal } from "../components/AddLeadModal.js";
 import { ImportLeadsModal } from "../components/ImportLeadsModal.js";
 import { FilterPopover, DEFAULT_FILTERS, activeFilterCount, type BoardFilters, type TriState } from "../components/FilterPopover.js";
 import { ToastStack, useToasts } from "../components/Toast.js";
+import { isFollowUpFilter } from "../followUp.js";
 import { IconChevronDown, IconPlus, IconRows, IconSearch, IconTable, IconX } from "../components/icons.js";
 
 type ViewMode = "stages" | "table";
@@ -49,6 +50,7 @@ function filterParams(filters: BoardFilters, q: string): URLSearchParams {
   for (const [k, v] of tri) if (v !== "any") params.set(k, v);
   if (filters.source) params.set("source", filters.source);
   if (filters.tag) params.set("tag", filters.tag);
+  if (filters.followUp) params.set("followUp", filters.followUp);
   return params;
 }
 
@@ -62,6 +64,7 @@ function filterBody(filters: BoardFilters, q: string, stageId: string | null) {
   if (filters.doNotMessage !== "any") body["doNotMessage"] = filters.doNotMessage;
   if (filters.source) body["source"] = filters.source;
   if (filters.tag) body["tag"] = filters.tag;
+  if (filters.followUp) body["followUp"] = filters.followUp;
   return body;
 }
 
@@ -137,7 +140,11 @@ export function LeadsView() {
 
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
-  const [filters, setFilters] = useState<BoardFilters>(DEFAULT_FILTERS);
+  // /leads?followUp=due (dashboard "Follow-ups due" link) opens the board on today's call list.
+  const [filters, setFilters] = useState<BoardFilters>(() => {
+    const fu = new URLSearchParams(window.location.search).get("followUp");
+    return isFollowUpFilter(fu) ? { ...DEFAULT_FILTERS, followUp: fu } : DEFAULT_FILTERS;
+  });
   const [sourceNames, setSourceNames] = useState<string[]>([]);
   useEffect(() => {
     apiRequest<{ items: { name: string }[] }>("/api/v1/lead-sources")

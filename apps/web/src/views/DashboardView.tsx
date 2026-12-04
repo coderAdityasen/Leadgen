@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api.js";
+import { followUpLabel } from "../followUp.js";
 import { useRouter } from "../router.js";
 import { ServicesModal } from "../components/ServicesModal.js";
 
@@ -47,6 +48,69 @@ interface StatusOverview {
     ai: boolean;
   };
   red: string[];
+}
+
+interface FollowUpList {
+  counts: { overdue: number; today: number; upcoming: number };
+  items: { id: string; displayName: string; stageName: string; followUpAt: string | null; followUpNote: string | null; primaryPhone: string | null }[];
+  nextCursor: string | null;
+}
+
+/** Today's call list (2026-12-04 complaint): overdue first, then the rest of today. */
+function FollowUpsPanel({ onOpen }: { onOpen: (to: string) => void }) {
+  const [data, setData] = useState<FollowUpList | null>(null);
+  useEffect(() => {
+    let alive = true;
+    const load = () =>
+      apiRequest<FollowUpList>("/api/v1/leads/follow-ups?scope=due&limit=8")
+        .then((r) => alive && setData(r))
+        .catch(() => {});
+    load();
+    const t = setInterval(load, 60_000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+  if (!data) return null;
+  const due = data.counts.overdue + data.counts.today;
+  return (
+    <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
+      <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-sm">
+        <span className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Follow-ups today</span>
+        <span className={`font-semibold ${data.counts.overdue ? "text-rose-600 dark:text-rose-400" : "text-slate-600 dark:text-slate-300"}`}>
+          {data.counts.overdue} overdue
+        </span>
+        <span className="font-semibold text-slate-900 dark:text-white">{data.counts.today} later today</span>
+        <span className="text-slate-500 dark:text-slate-400">{data.counts.upcoming} upcoming</span>
+        <span className="flex-1" />
+        {due > 0 && (
+          <button type="button" onClick={() => onOpen("/leads?followUp=due")} className="text-indigo-600 dark:text-indigo-400 hover:underline font-bold text-xs">
+            Open all {due} →
+          </button>
+        )}
+      </div>
+      {data.items.length === 0 ? (
+        <p className="m-0 text-sm text-slate-500 dark:text-slate-400">No calls promised for today. Set a follow-up on a lead page when a customer says “call me later”.</p>
+      ) : (
+        <ul className="m-0 p-0 list-none divide-y divide-slate-100 dark:divide-slate-800">
+          {data.items.map((it) => {
+            const l = followUpLabel(it.followUpAt);
+            return (
+              <li key={it.id}>
+                <button type="button" onClick={() => onOpen(`/leads/${it.id}`)} className="w-full text-left flex flex-wrap items-center gap-x-3 gap-y-0.5 py-2 hover:bg-slate-50 dark:hover:bg-slate-800/50 rounded-lg px-2">
+                  <span className={`text-xs font-bold ${l?.tone === "overdue" ? "text-rose-600 dark:text-rose-400" : "text-amber-600 dark:text-amber-400"}`}>{l?.text}</span>
+                  <span className="font-semibold text-slate-900 dark:text-white">{it.displayName}</span>
+                  <span className="text-xs text-slate-500">{it.stageName}</span>
+                  {it.followUpNote && <span className="text-sm text-slate-600 dark:text-slate-300 truncate max-w-full">{it.followUpNote}</span>}
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
 }
 
 export function DashboardView() {
@@ -328,6 +392,8 @@ export function DashboardView() {
           </button>
         </div>
       )}
+
+      <FollowUpsPanel onOpen={navigate} />
 
       {/* Core Features Hub */}
       <div>

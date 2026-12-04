@@ -32,6 +32,9 @@ export interface LeadCard {
   hiddenNumber?: boolean;
   /** Another lead that looks like the same person (N3). */
   possibleDuplicateOf?: string | null;
+  /** When to get back to this lead (ISO) and what about; null = none planned. */
+  followUpAt?: string | null;
+  followUpNote?: string | null;
   source?: string | null;
   campaign?: string | null;
   tags?: string[];
@@ -80,7 +83,7 @@ export interface SequenceBrief {
 export type LeadPatch = Partial<
   Pick<
     LeadCard,
-    "displayName" | "notes" | "stageId" | "aiEnabled" | "requireApproval" | "automationPaused" | "doNotMessage" | "email" | "company" | "source" | "campaign"
+    "displayName" | "notes" | "stageId" | "aiEnabled" | "requireApproval" | "automationPaused" | "doNotMessage" | "email" | "company" | "source" | "campaign" | "followUpAt" | "followUpNote"
   >
 > & { addTags?: string[]; removeTags?: string[]; tags?: string[] };
 
