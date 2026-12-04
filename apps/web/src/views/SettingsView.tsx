@@ -349,7 +349,8 @@ export function SettingsView() {
             />
             <span className="text-xs text-slate-500 dark:text-slate-400">
               Used for {"{{display_name}}"} / {"{{first_name}}"} when a lead is still named after its phone number or is a
-              hidden-number contact, e.g. &quot;Hi there&quot; instead of &quot;Hi +91 98…&quot;.
+              hidden-number contact, e.g. &quot;Hi there&quot; instead of &quot;Hi +91 98…&quot;. When the name is followed by
+              ji / sir / madam / bhai, that word is used alone: &quot;Namaste {"{{first_name}}"} ji&quot; becomes &quot;Namaste ji&quot;.
             </span>
           </label>
         </div>
