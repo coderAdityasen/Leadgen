@@ -11,6 +11,42 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | D1 | Personalisation: no "Hi +91…" / literal `{{display_name}}` (2026-12-03 complaint) | ✅ |
 | N3 | Duplicate hidden-number vs phone lead: warning + merge | ✅ |
 | A1–A3 | Automation rules (Claude's spec, corrected in `AUTOMATION.md`): engine, Automations page, existing screens | ✅ |
+| F1 | Follow-up reminders: date + note per lead, today's call list, overdue count, board filter (2026-12-04 complaint) | ✅ |
+
+## 2026-12-04: follow-up reminders (F1)
+
+**Complaint (used-car dealership, Lucknow, ~10k leads, 3 salespeople):** buyers say "call me after
+salary on the 7th" / "Sunday test drive". LeadDesk had nowhere to put that except free-text notes:
+no date on the lead (`migrations/001_init.sql`, `003_crm_fields.sql`), no reminder, no "who do I
+call today" list, nothing overdue on the dashboard (`DashboardView.tsx` only shows queue/caps),
+and the board filters (`crm.ts filterConditions`) had no date at all. A promised call was missed
+and the buyer bought elsewhere.
+
+**Fix**
+* Migration `013_follow_up.sql`: `lead.follow_up_at`, `lead.follow_up_note`, partial index
+  `idx_lead_follow_up (follow_up_at, id) WHERE follow_up_at IS NOT NULL AND archived_at IS NULL`.
+* `src/followUp.ts`: input parsing (ISO with offset or epoch ms; date-only refused; up to 5 years
+  ahead / 1 year back; note ≤ 500 chars), scopes `due` (overdue + rest of today) / `overdue` /
+  `today` / `upcoming` / `set` / `none`, "today" ends at midnight in the **desk timezone**
+  (`operator.timezone`, same clock as the daily cap), counts, keyset cursor.
+* `crm.updateLead` (so `PATCH /leads/:id`, the WhatsApp side panel and `POST /leads/bulk` patch
+  all get it): `followUpAt`, `followUpNote`; rescheduling keeps the note, `followUpAt: null`
+  ("Done") clears both, a note without a time is refused. `POST /leads` accepts both.
+* Cards and `GET /leads/:id` return `followUpAt` / `followUpNote`. Board / bulk filter
+  `followUp=<scope>` (SQL, counts follow it). New `GET /leads/follow-ups?scope=&limit=&cursor=`:
+  soonest first (overdue on top), paged on `(follow_up_at, id)`, with `{overdue, today, upcoming}`.
+* Merge (N3) keeps the earlier follow-up of the two leads.
+* Web: lead page "Follow-up" card (date-time, note, quick picks In 2 hours / Tomorrow 10 am /
+  In 3 days / Next Monday, Done); board chip (red overdue, amber today); Filter → Follow-up;
+  dashboard "Follow-ups today" panel (counts + next 8, "Open all N" → `/leads?followUp=due`).
+
+**Not done (next):** follow-up on the WhatsApp side panel UI (API already works there), a
+`follow_up` CSV import column, per-agent call lists (needs P3 assignment).
+
+**Tests:** new `tests/followUp.test.ts` (10) and `tests/followUpWeb.test.ts` (3); `db.test.ts`
+now expects 13 migrations. Vitest 29 files, 241 passed, 1 skipped (was 228 + 1 skipped); libSQL
+run 240 passed, 2 skipped. `npm run typecheck`, `npm run build`: clean. No messaging behaviour
+changed, so the fake-WhatsApp e2e was not re-run.
 
 ## 2026-12-03: automation rules (approved by Aditya, built in 3 stages)
 
