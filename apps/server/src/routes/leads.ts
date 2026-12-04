@@ -2,7 +2,8 @@ import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
-import { checkContactFields, checkSourceFields, getBoard, parseBoardFilter, updateLead } from "../crm.js";
+import { checkContactFields, checkSourceFields, getBoard, listFollowUps, parseBoardFilter, updateLead } from "../crm.js";
+import { parseFollowUpAt, parseFollowUpNote, parseFollowUpScope } from "../followUp.js";
 import { tagsFor } from "../leadSource.js";
 import { invalidTemplateToken } from "../template.js";
 import { mergeLeads } from "../merge.js";
@@ -37,6 +38,8 @@ interface LeadRow {
   campaign?: string | null;
   possible_duplicate_of?: string | null;
   merged_into?: string | null;
+  follow_up_at?: number | null;
+  follow_up_note?: string | null;
 }
 
 interface PhoneRow {
@@ -69,6 +72,8 @@ function formatLeadDetail(lead: LeadRow, phones: PhoneRow[], stageName?: string,
     tags,
     possibleDuplicateOf: lead.possible_duplicate_of ?? null,
     mergedInto: lead.merged_into ?? null,
+    followUpAt: lead.follow_up_at ? new Date(lead.follow_up_at).toISOString() : null,
+    followUpNote: lead.follow_up_note ?? null,
     archivedAt: lead.archived_at ? new Date(lead.archived_at).toISOString() : null,
     phones: phones.map((p) => ({
       id: p.id,
@@ -99,6 +104,23 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       limit: query["limit"] ? parseInt(query["limit"], 10) || undefined : undefined,
     });
     return reply.code(200).send(board);
+  });
+
+  // GET /leads/follow-ups?scope=due|overdue|today|upcoming|set&limit=&cursor=
+  // Today's call list: soonest first, overdue on top, with overdue / today / upcoming counts.
+  app.get("/leads/follow-ups", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const query = (request.query ?? {}) as Record<string, string | undefined>;
+    if (query["scope"] !== undefined && (!parseFollowUpScope(query["scope"]) || query["scope"] === "none")) {
+      return reply.code(400).send({
+        error: { code: "validation", message: "scope must be due, overdue, today, upcoming or set.", details: {} },
+      });
+    }
+    return reply.code(200).send(await listFollowUps(app.db, {
+      scope: parseFollowUpScope(query["scope"]),
+      limit: query["limit"] ? parseInt(query["limit"], 10) || undefined : undefined,
+      cursor: query["cursor"] || undefined,
+    }));
   });
 
   // GET /leads
@@ -190,6 +212,8 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       source?: string | null;
       campaign?: string | null;
       tags?: string[];
+      followUpAt?: string | number | null;
+      followUpNote?: string | null;
     };
 
     if (!body.displayName || typeof body.displayName !== "string" || !body.displayName.trim()) {
@@ -250,6 +274,14 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    const fuAt = parseFollowUpAt(body.followUpAt, Date.now());
+    const fuNote = parseFollowUpNote(body.followUpNote);
+    if (!fuAt.ok || !fuNote.ok) {
+      return reply.code(400).send({
+        error: { code: "validation", message: !fuAt.ok ? fuAt.message : (fuNote as { message: string }).message, details: {} },
+      });
+    }
+
     const leadId = generateUlid("led");
     const now = Date.now();
     const notes = body.notes ?? "";
@@ -265,6 +297,10 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       }
       if (body.source !== undefined || body.campaign !== undefined || body.tags !== undefined) {
         await updateLead(db, leadId, { source: body.source, campaign: body.campaign, tags: body.tags });
+      }
+
+      if (fuAt.value) {
+        await updateLead(db, leadId, { followUpAt: fuAt.value, followUpNote: fuNote.value ?? null });
       }
 
       if (normalizedPhone) {

@@ -38,6 +38,7 @@ Status of every item lives in [CHANGELOG.md](./CHANGELOG.md).
 | 10 | No lead source / campaign / tags; no source report | `lead` table has no such columns; no report route | P4 |
 | 11 | Drip greets "Hi +91…" / "Hi WhatsApp contact (hidden number …)"; quick replies sent with literal `{{display_name}}` | `renderStepBody` ignores `name_is_placeholder`; manual/scheduled sends never render tokens | D1 (done) |
 | 12 | Same person as hidden-number lead + phone lead, no merge (N3) | lid matches lead A, phone matches lead B | N3 (done) |
+| 13 | "Call me after the 7th" lives only in notes: no follow-up date, no today's call list, nothing overdue | `lead` has no follow-up column; no date filter; dashboard has no lead tasks | F1 (done) |
 
 ## Phase 1: messaging correctness (done)
 
@@ -160,6 +161,16 @@ Full design and as-built notes: `AUTOMATION.md`.
 * **Reply detection:** `onCustomerMessage` (60 s clock tolerance, N9) marks `replied_at`, ends a
   waiting enrollment and emits "lead replied" when the customer answers our last message.
 * **P3 (agents) must scope:** rules are owner-only; the run log and backfill touch all leads.
+
+## F1 follow-up reminders (done, 2026-12-04)
+
+* Migration `013_follow_up.sql`: `lead.follow_up_at`, `follow_up_note`, partial index on
+  `(follow_up_at, id)` for live leads.
+* `src/followUp.ts` (parsing, scopes, desk-timezone "today", counts, cursor); `updateLead`,
+  `POST /leads`, board/bulk filter `followUp`, `GET /leads/follow-ups`; merge keeps the earlier.
+* **P3 must scope:** `GET /leads/follow-ups` and the `followUp` filter become "my follow-ups" for
+  agents (add `leadScope` there too); round-robin should not move a lead with a follow-up set by
+  another agent without telling them.
 
 ## Test plan
 

@@ -6,6 +6,7 @@ import type { Db } from "./db.js";
 import { emitAutomationEvent, scheduleDrain, type Origin } from "./automation.js";
 import { generateUlid } from "@leaddesk/shared";
 import { parseAndNormalizePhone } from "./phone.js";
+import { clockFor, followUpClock, followUpCondition, followUpCounts, parseFollowUpAt, parseFollowUpNote, parseFollowUpScope, decodeFollowUpCursor, encodeFollowUpCursor, type FollowUpClock, type FollowUpScope } from "./followUp.js";
 import { addLeadTags, canonicalSource, normalizeTags, removeLeadTags, setLeadTags, tagsFor } from "./leadSource.js";
 
 export type Result<T> =
@@ -46,6 +47,9 @@ export interface LeadCard {
   tags: string[];
   /** Another lead that looks like the same person (N3); merge or dismiss. */
   possibleDuplicateOf: string | null;
+  /** When the team should get back to this lead (ISO), and what about. null = none planned. */
+  followUpAt: string | null;
+  followUpNote: string | null;
   archivedAt: string | null;
   primaryPhone: string | null;
   waJid: string | null;
@@ -185,6 +189,8 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     campaign: r.campaign ?? null,
     tags: tagMap.get(r.id) ?? [],
     possibleDuplicateOf: r.possible_duplicate_of ?? null,
+    followUpAt: iso(r.follow_up_at),
+    followUpNote: r.follow_up_note ?? null,
     archivedAt: iso(r.archived_at),
     primaryPhone: r.primary_e164 ?? null,
     waJid: r.primary_wa_jid ?? null,
@@ -228,6 +234,16 @@ export interface BoardFilter {
   source?: string;
   campaign?: string;
   tag?: string;
+  /** Follow-up reminder: due (overdue + rest of today), overdue, today, upcoming, set, none. */
+  followUp?: FollowUpScope;
+  /** "Now" and end of today in the desk timezone; filled by withFollowUpClock. */
+  followUpClock?: FollowUpClock;
+}
+
+/** Resolve the desk-timezone clock once per request when a follow-up filter is used. */
+export async function withFollowUpClock<T extends BoardFilter>(db: Db, f: T): Promise<T> {
+  if (!f.followUp || f.followUpClock) return f;
+  return { ...f, followUpClock: await followUpClock(db) };
 }
 
 export interface BoardQuery extends BoardFilter {
@@ -254,6 +270,7 @@ export function parseBoardFilter(raw: Record<string, unknown> | null | undefined
     source: typeof r["source"] === "string" && r["source"] ? r["source"] : undefined,
     campaign: typeof r["campaign"] === "string" && r["campaign"] ? r["campaign"] : undefined,
     tag: typeof r["tag"] === "string" && r["tag"] ? r["tag"].trim().toLowerCase() : undefined,
+    followUp: parseFollowUpScope(r["followUp"]),
   };
 }
 
@@ -292,6 +309,11 @@ export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = 
     where.push("EXISTS (SELECT 1 FROM lead_tag t WHERE t.lead_id = l.id AND t.tag = ?)");
     params.push(f.tag);
   }
+  if (f.followUp) {
+    const c = followUpCondition(f.followUp, f.followUpClock ?? clockFor(Date.now(), "UTC"));
+    where.push(c.sql);
+    params.push(...c.params);
+  }
   if (f.inSequence) {
     where.push(
       `${f.inSequence === "yes" ? "" : "NOT "}EXISTS (SELECT 1 FROM sequence_enrollment e WHERE e.lead_id = l.id AND e.status = 'active')`
@@ -318,7 +340,8 @@ function decodeCursor(cursor: string | undefined): { createdAt: number; id: stri
 }
 
 /** Ids of every lead matching a filter, newest first (bulk "select all matching"). */
-export async function idsMatching(db: Db, f: BoardFilter, max: number): Promise<string[]> {
+export async function idsMatching(db: Db, filter: BoardFilter, max: number): Promise<string[]> {
+  const f = await withFollowUpClock(db, filter);
   const { where, params } = filterConditions(f);
   const rows = await db
     .prepare(`SELECT l.id ${LEAD_FROM} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY l.created_at DESC, l.id DESC LIMIT ?`)
@@ -327,7 +350,8 @@ export async function idsMatching(db: Db, f: BoardFilter, max: number): Promise<
 }
 
 /** Per-stage count of leads matching the filter (ignores the filter's stageId). */
-export async function matchingCounts(db: Db, f: BoardFilter): Promise<Map<string, number>> {
+export async function matchingCounts(db: Db, filter: BoardFilter): Promise<Map<string, number>> {
+  const f = await withFollowUpClock(db, filter);
   const { where, params } = filterConditions(f, { withStage: false });
   const rows = await db
     .prepare(`SELECT l.stage_id AS stage_id, COUNT(*) AS n ${LEAD_FROM} ${where.length ? `WHERE ${where.join(" AND ")}` : ""} GROUP BY l.stage_id`)
@@ -356,7 +380,8 @@ async function stagePage(db: Db, f: BoardFilter, stageId: string, limit: number,
  * leads in other stages. Before, the board loaded the newest 500 leads of the whole account
  * and filtered/counted them in the browser.
  */
-export async function getBoard(db: Db, query: BoardQuery) {
+export async function getBoard(db: Db, rawQuery: BoardQuery) {
+  const query = await withFollowUpClock(db, rawQuery);
   const stages = await listStagesWithCounts(db);
   const matching = await matchingCounts(db, query);
   const nextCursors: Record<string, string | null> = {};
@@ -387,6 +412,41 @@ export async function getBoard(db: Db, query: BoardQuery) {
     nextCursors,
     nextCursor: query.stageId ? nextCursors[query.stageId] ?? null : null,
     truncated,
+  };
+}
+
+/**
+ * Today's call list: live leads with a follow-up in `scope`, soonest first (overdue on top),
+ * keyset-paged on (follow_up_at, id), plus overdue / today / upcoming counts.
+ */
+export async function listFollowUps(
+  db: Db,
+  opts: { scope?: FollowUpScope; limit?: number; cursor?: string; clock?: FollowUpClock } = {}
+) {
+  const clock = opts.clock ?? await followUpClock(db);
+  const scope: FollowUpScope = opts.scope && opts.scope !== "none" ? opts.scope : "due";
+  const limit = Math.min(Math.max(opts.limit ?? 50, 1), 200);
+  const cond = followUpCondition(scope, clock);
+  const where = ["l.archived_at IS NULL", cond.sql];
+  const params: (string | number)[] = [...cond.params];
+  const c = decodeFollowUpCursor(opts.cursor);
+  if (c) {
+    where.push("(l.follow_up_at > ? OR (l.follow_up_at = ? AND l.id > ?))");
+    params.push(c.at, c.at, c.id);
+  }
+  const rows = await db
+    .prepare(`${LEAD_SELECT} WHERE ${where.join(" AND ")} ORDER BY l.follow_up_at ASC, l.id ASC LIMIT ?`)
+    .all(...params, limit + 1) as any[];
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  return {
+    scope,
+    timezone: clock.timezone,
+    now: new Date(clock.now).toISOString(),
+    dayEnd: new Date(clock.dayEnd).toISOString(),
+    counts: await followUpCounts(db, clock),
+    items: await buildCards(db, page),
+    nextCursor: hasMore ? encodeFollowUpCursor(page[page.length - 1]) : null,
   };
 }
 
@@ -501,6 +561,17 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
   const sf = sourceFields.value;
 
   const now = Date.now();
+  const fuAt = parseFollowUpAt(b["followUpAt"], now);
+  if (!fuAt.ok) return fail(400, "validation", fuAt.message);
+  const fuNote = parseFollowUpNote(b["followUpNote"]);
+  if (!fuNote.ok) return fail(400, "validation", fuNote.message);
+  if (fuNote.value && fuAt.value === undefined && lead.follow_up_at == null) {
+    return fail(400, "validation", "Set followUpAt together with followUpNote.");
+  }
+  // Clearing the time (done / cancelled) clears its note too, unless a new note is given with a new time.
+  const followUpAt = fuAt.value !== undefined ? fuAt.value : lead.follow_up_at ?? null;
+  // Rescheduling without a note keeps the old note.
+  const followUpNote = followUpAt === null ? null : fuNote.value !== undefined ? fuNote.value : lead.follow_up_note ?? null;
   const flag = (key: string, current: number) => (b[key] !== undefined ? (b[key] ? 1 : 0) : current);
   const stageId = (b["stageId"] as string | undefined) ?? lead.stage_id;
   const stageChangedAt = stageId !== lead.stage_id ? now : lead.stage_changed_at ?? lead.created_at;
@@ -511,7 +582,7 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
       SET display_name = ?, notes = ?, stage_id = ?, ai_enabled = ?, require_approval = ?,
           automation_paused = ?, do_not_message = ?, email = ?, company = ?, stage_changed_at = ?, updated_at = ?,
           name_is_placeholder = ?, do_not_message_reason = ?, do_not_message_at = ?,
-          source = ?, campaign = ?
+          source = ?, campaign = ?, follow_up_at = ?, follow_up_note = ?
       WHERE id = ?
     `).run(
       typeof b["displayName"] === "string" ? b["displayName"].trim() : lead.display_name,
@@ -538,6 +609,8 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
           : lead.do_not_message_at ?? null,
       sf.source !== undefined ? sf.source : lead.source ?? null,
       sf.campaign !== undefined ? sf.campaign : lead.campaign ?? null,
+      followUpAt,
+      followUpNote,
       leadId
     );
     if (stageId !== lead.stage_id && opts.runAutomations !== false) {

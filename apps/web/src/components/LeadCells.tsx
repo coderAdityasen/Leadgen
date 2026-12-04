@@ -1,3 +1,4 @@
+import { followUpLabel } from "../followUp.js";
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   daysSince,
@@ -85,6 +86,21 @@ export function PersonalCell({ lead, showToggles = true }: { lead: LeadCard; sho
             Hidden number
           </span>
         )}
+        {(() => {
+          const fu = followUpLabel(lead.followUpAt);
+          if (!fu) return null;
+          const tone =
+            fu.tone === "overdue"
+              ? "bg-rose-100 text-rose-700 dark:bg-rose-950/70 dark:text-rose-300"
+              : fu.tone === "today"
+                ? "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                : "bg-sky-50 text-sky-700 dark:bg-sky-950/60 dark:text-sky-300";
+          return (
+            <span title={lead.followUpNote ? `Follow up: ${lead.followUpNote}` : "Follow up"} className={`inline-flex items-center rounded-full px-2 py-0.5 text-[10.5px] font-bold ${tone}`}>
+              ⏰ {fu.text}
+            </span>
+          );
+        })()}
         {lead.possibleDuplicateOf && (
           <span
             title="WhatsApp shows the same number on another lead. Open the lead to merge them."

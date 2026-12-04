@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { IconFilter } from "./icons.js";
 import { apiRequest } from "../api.js";
+import { FOLLOW_UP_FILTERS, type FollowUpFilter } from "../followUp.js";
 
 export type TriState = "any" | "yes" | "no";
 
@@ -13,6 +14,8 @@ export interface BoardFilters {
   /** Lead source name, "__none__" for leads with no source, "" for any. */
   source: string;
   tag: string;
+  /** Follow-up reminder scope ("" = any). */
+  followUp: FollowUpFilter;
 }
 
 export const DEFAULT_FILTERS: BoardFilters = {
@@ -23,6 +26,7 @@ export const DEFAULT_FILTERS: BoardFilters = {
   includeArchived: false,
   source: "",
   tag: "",
+  followUp: "",
 };
 
 export function activeFilterCount(f: BoardFilters): number {
@@ -33,7 +37,8 @@ export function activeFilterCount(f: BoardFilters): number {
     (f.doNotMessage !== "any" ? 1 : 0) +
     (f.includeArchived ? 1 : 0) +
     (f.source ? 1 : 0) +
-    (f.tag ? 1 : 0)
+    (f.tag ? 1 : 0) +
+    (f.followUp ? 1 : 0)
   );
 }
 
@@ -128,6 +133,20 @@ export function FilterPopover({ value, onChange }: { value: BoardFilters; onChan
                 </div>
               </fieldset>
             ))}
+            <label className="flex flex-col gap-1 text-[12px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+              Follow-up
+              <select
+                className="crm-ctl normal-case tracking-normal font-medium"
+                value={value.followUp}
+                onChange={(e) => onChange({ ...value, followUp: e.target.value as FollowUpFilter })}
+              >
+                {FOLLOW_UP_FILTERS.map((f) => (
+                  <option key={f.value} value={f.value}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <label className="flex flex-col gap-1 text-[12px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400">
               Source
               <select
