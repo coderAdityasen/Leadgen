@@ -172,6 +172,23 @@ Full design and as-built notes: `AUTOMATION.md`.
   agents (add `leadScope` there too); round-robin should not move a lead with a follow-up set by
   another agent without telling them.
 
+## Schema drift repair and live fixes N11–N15 (done, 2026-12-04)
+
+* `runMigrations` still applies numbered files once (version table), then `repairSchemaDrift`
+  (`src/schemaRepair.ts`) makes the database match what the files define: missing tables,
+  columns and indexes are added (add-only, idempotent, logged as `desk.schema.repaired`, shown in
+  `/status.schemaRepair`). A recorded version is no longer proof that its SQL ran.
+* Rule for future migrations: keep every `ALTER TABLE … ADD COLUMN` on one statement with a
+  constant default (the repair copies that text); put data backfills that must follow a column in
+  `BACKFILLS` in `schemaRepair.ts`.
+* Inbound never depends on optional desk_policy columns (`SELECT *` + defaults; rule errors are
+  logged, the message is still stored). Opt-out keywords fall back to the defaults when empty.
+* Sequences with enrollments: steps are edited in place (stable step ids), appended, or removed
+  only when unreached; queued unsent rows of an edited step are re-rendered.
+* Templates: honorific-aware fallback greeting; `[…]` fill-ins reported as warnings everywhere a
+  sequence is saved or started by a rule.
+* A STOP is not a reply for automation (`lead_replied` is not emitted for an opt-out message).
+
 ## Test plan
 
 | Layer | How |

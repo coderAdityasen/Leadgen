@@ -25,6 +25,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import BetterSqlite3 from "better-sqlite3";
 import { createClient, type Client as LibsqlClient, type InValue, type Transaction as LibsqlTx } from "@libsql/client";
+import { repairSchemaDrift } from "./schemaRepair.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_MIGRATIONS_DIR = join(here, "../migrations");
@@ -188,6 +189,8 @@ const txStore = new AsyncLocalStorage<TxContext>();
 
 export class Db {
   private readonly lock = new Mutex();
+  /** Schema drift found and fixed (or not) when this database was opened; see schemaRepair.ts. */
+  schemaRepair: { repaired: string[]; failed: string[] } = { repaired: [], failed: [] };
   constructor(
     private readonly engine: Engine,
     /** where this database lives (file path or URL without token), for logs */
@@ -366,6 +369,20 @@ export async function runMigrations(db: Db, migrationsDir: string = DEFAULT_MIGR
       await db.prepare("INSERT INTO schema_migration (version, applied_at) VALUES (?, ?)").run(version, Date.now());
     });
     count++;
+  }
+
+  // A version recorded as applied does not prove its SQL ran here (bug N11): add anything the
+  // migrations define that this database is missing. Never blocks opening the database.
+  try {
+    db.schemaRepair = await repairSchemaDrift(db, migrationsDir);
+  } catch (err) {
+    db.schemaRepair = { repaired: [], failed: [`check: ${err instanceof Error ? err.message : String(err)}`] };
+  }
+  const { repaired, failed } = db.schemaRepair;
+  if (repaired.length || failed.length) {
+    console.warn(
+      JSON.stringify({ event: "desk.schema.repaired", db: db.location, repaired, failed })
+    );
   }
 
   return count;

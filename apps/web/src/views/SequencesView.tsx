@@ -36,8 +36,18 @@ interface SequenceDetail {
   /** Hours after the last step before "finished with no reply" rules fire. */
   noReplyWaitHours?: number;
   steps: SequenceStep[];
+  /** e.g. "Step 5 still has [price list]…" (server checks the saved text). */
+  warnings?: string[];
+  /** set by a save: leads are in this sequence, so steps were edited in place */
+  inUse?: boolean;
+  updatedQueuedMessages?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+/** "[price list]"-style fill-ins left in a message (same rule as the server). */
+function fillIns(body: string): string[] {
+  return [...new Set(body.match(/\[[^\[\]\n]{1,40}\]/g) ?? [])];
 }
 
 interface Enrollment {
@@ -356,8 +366,12 @@ export function SequencesView() {
       setSequences((prev) =>
         prev.map((s) => (s.id === selectedSeqId ? { ...s, stepCount: updated.steps.length } : s))
       );
-      setStepsSuccess("Sequence workflow steps saved successfully.");
-      setTimeout(() => setStepsSuccess(null), 4000);
+      const warn = updated.warnings?.length ? ` ⚠️ ${updated.warnings.join(" ")}` : "";
+      const inUse = updated.inUse
+        ? ` Leads already in this sequence get the new text from their next message${updated.updatedQueuedMessages ? ` (${updated.updatedQueuedMessages} waiting message${updated.updatedQueuedMessages === 1 ? "" : "s"} updated)` : ""}.`
+        : "";
+      setStepsSuccess(`Sequence workflow steps saved successfully.${inUse}${warn}`);
+      setTimeout(() => setStepsSuccess(null), warn ? 12000 : 4000);
     } catch (err: unknown) {
       const msg = (err as { message?: string }).message || "Failed to save steps";
       setStepsError(msg);
@@ -799,6 +813,11 @@ export function SequencesView() {
                             <span>Plain text only · Plain line breaks supported</span>
                             <span>{step.body.length} characters</span>
                           </div>
+                          {fillIns(step.body).length > 0 && (
+                            <div className="mt-2 p-2.5 rounded-lg text-xs border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300">
+                              ⚠️ Still to fill in: <span className="font-mono">{fillIns(step.body).join(", ")}</span>. Customers receive this text exactly as written, so replace it with the real value before leads reach this step.
+                            </div>
+                          )}
                         </div>
 
                         {/* Live WhatsApp Bubble Preview */}

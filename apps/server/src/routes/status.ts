@@ -233,11 +233,16 @@ export const statusRoutes: FastifyPluginAsync = async (app) => {
       red.push("ai_failures");
     }
 
+    // Columns/tables/indexes that were missing when this database was opened (bug N11).
+    const schemaRepair = { repaired: db.schemaRepair.repaired, failed: db.schemaRepair.failed.length };
+    if (db.schemaRepair.failed.length > 0) red.push("schema_drift");
+
     return reply.code(200).send({
       ok: dbWritable,
       version: "0.1.0",
       uptimeSeconds: Math.floor(process.uptime()),
       schemaVersion,
+      schemaRepair,
       dbWritable,
       connection,
       sender: senderObj,

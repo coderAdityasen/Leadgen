@@ -76,7 +76,30 @@ export function renderTemplate(template: string, lead: NameSource | null | undef
   if (!hasTemplateToken(template)) return template;
   const display = greetingName(lead, fallback);
   const first = firstName(lead, fallback);
-  return template
+  let out = template;
+  if (display === (normalizeNameFallback(fallback) ?? DEFAULT_NAME_FALLBACK)) {
+    // No real name (bug N13): "Namaste {{first_name}} ji" must not become "Namaste there ji".
+    // When an honorific follows the token, the honorific alone is the greeting: "Namaste ji",
+    // and at the start of a line "Ji, ek update…".
+    out = out.replace(HONORIFIC_AFTER_TOKEN, (_m, _tok, word: string, offset: number, whole: string) => {
+      const atLineStart = offset === 0 || /\n[ \t]*$/.test(whole.slice(0, offset));
+      return atLineStart ? word.charAt(0).toUpperCase() + word.slice(1) : word;
+    });
+  }
+  return out
     .replace(/\{\{display_name\}\}/g, () => display)
     .replace(/\{\{first_name\}\}/g, () => first);
+}
+
+/** `{{token}}` followed by a respectful word that already works as a greeting on its own. */
+const HONORIFIC_AFTER_TOKEN =
+  /\{\{(display_name|first_name)\}\}[ \t]+(ji|jee|sir|madam|ma'am|mam|sahab|saheb|sahib|bhai|bhaiya|didi|bhabhi)(?![\p{L}\p{N}])/giu;
+
+/**
+ * Square-bracket fill-ins left in a message, e.g. "[price list]" or "[dealer_name]" (bug N14):
+ * almost always template text the desk meant to replace before it goes to customers.
+ */
+export function unfilledPlaceholders(body: string): string[] {
+  const found = body.match(/\[[^\[\]\n]{1,40}\]/g) ?? [];
+  return [...new Set(found)];
 }

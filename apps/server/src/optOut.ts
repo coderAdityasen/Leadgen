@@ -50,6 +50,16 @@ export function matchesKeyword(text: string, keywords: string[]): boolean {
   return keywords.includes(n);
 }
 
+/**
+ * The opt-out keywords in force. The list can never be empty (the API refuses that), so a
+ * missing or empty value means the column is missing / unreadable: use the defaults rather than
+ * silently ignoring every STOP (bug N11).
+ */
+export function effectiveOptOutKeywords(csv: string | null | undefined): string[] {
+  const list = splitKeywords(csv ?? "");
+  return list.length > 0 ? list : [...DEFAULT_OPT_OUT_KEYWORDS];
+}
+
 export interface InboundRulePolicy {
   opt_out_keywords?: string | null;
   opt_in_keywords?: string | null;
@@ -71,7 +81,7 @@ export async function applyInboundRules(
   args: { leadId: string; text: string; waTimestampMs: number; nowMs: number; policy: InboundRulePolicy }
 ): Promise<InboundRuleOutcome> {
   const { leadId, text, waTimestampMs, nowMs, policy } = args;
-  const optOut = splitKeywords(policy.opt_out_keywords ?? DEFAULT_OPT_OUT_KEYWORDS.join(","));
+  const optOut = effectiveOptOutKeywords(policy.opt_out_keywords);
   const optIn = splitKeywords(policy.opt_in_keywords ?? DEFAULT_OPT_IN_KEYWORDS.join(","));
 
   return await db.transaction(async () => {
