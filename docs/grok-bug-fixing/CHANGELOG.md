@@ -12,6 +12,62 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | N3 | Duplicate hidden-number vs phone lead: warning + merge | ✅ |
 | A1–A3 | Automation rules (Claude's spec, corrected in `AUTOMATION.md`): engine, Automations page, existing screens | ✅ |
 | F1 | Follow-up reminders: date + note per lead, today's call list, overdue count, board filter (2026-12-04 complaint) | ✅ |
+| N11–N15 | Live schema drift heal (Settings 500, STOP/inbound broken), editable in-use sequences, greeting/placeholder fixes, STOP ≠ reply | ✅ |
+
+## 2026-12-04: live-account fixes after the FLOVAX setup (N11–N15)
+
+**N11 – live Settings save 500 / STOP and inbound broken (schema drift).** On the live Render +
+Turso account "tata", `PUT /desk-policy` failed with `SQLITE_UNKNOWN: no such column:
+opt_out_keywords` and `GET` showed `optOutKeywords: []`, while `/status` said `schemaVersion: 13`
+and later columns (008 `default_inbound_source`, 011 `automation_rules_paused`) were there. So
+version 6 is recorded in that database's `schema_migration` but 006's SQL never ran there, and
+`runMigrations` (`src/db.ts`) trusts the version table only, so nothing ever re-ran or checked it.
+The same gap breaks every customer message: `routes/inbound.ts` selected the three columns by
+name (500 → the extension retries the message forever and the inbound queue stalls behind it).
+(Tested: a fresh Turso-protocol run of 001–013 on libsql-server creates every column, so it is not
+the engine; the row for version 6 got there without 006 running.)
+* New `src/schemaRepair.ts`, run at the end of every `runMigrations` (account, default and
+  control databases): builds the schema the migration files produce (once per process, in-memory
+  SQLite), compares it with the database in one query, and adds missing tables, columns (exact
+  `ALTER … ADD COLUMN` text from the migration, else rebuilt from type/default) and indexes, plus
+  the data backfill that came with a column (006 `name_is_placeholder`). Idempotent, add-only,
+  never blocks opening. Logs `desk.schema.repaired` with what it fixed; `/status` returns
+  `schemaRepair: { repaired: [...], failed: n }` and `red: ["schema_drift"]` if something could not
+  be added.
+* `optOut.ts`: `effectiveOptOutKeywords()`: an empty/missing keyword list means the defaults (the
+  API never allows an empty list), so STOP / unsubscribe / band karo always work. `GET` and `PUT
+  /desk-policy` show and keep the defaults.
+* `routes/inbound.ts`: reads `SELECT *` and runs the STOP/reply rules in a try/catch, so a
+  missing column can never again turn a customer message into a 500 that is never stored.
+* Tests `tests/schemaDrift.test.ts` (fail before, pass after): a tenant with 001–005 and a
+  foreign "006" heals (columns, index, backfill, idempotent), Settings save and `/status` work on it,
+  and STOP is stored + opts out even with the keyword columns dropped.
+
+**N12 – steps locked forever once one lead was enrolled.** `PUT /sequences/:id/steps` returned
+409 `steps_in_use` if any enrollment (even finished) existed, so a typo or "[price list]" could
+never be fixed. Now: with enrollments, steps keep their ids and are edited in place (text and
+delay), steps can be added at the end, and steps nobody reached can be removed; removing a step a
+lead has reached (current step or any queue row) is still 409 with a clear message. Unsent queued
+messages of an edited step are re-rendered with the new text (`updatedQueuedMessages`). A delay
+change applies from the next step on (already queued rows keep their time).
+
+**N13 – "Namaste there ji".** `renderTemplate` (`src/template.ts`): when the lead has no real
+name and the token is followed by ji / sir / madam / bhai / sahab / didi…, the honorific alone is
+the greeting: "Namaste {{first_name}} ji" → "Namaste ji", "{{first_name}} ji, …" at a line start →
+"Ji, …". Named leads and English "Hi {{first_name}}," ("Hi there,") are unchanged.
+
+**N14 – literal "[placeholder]" text sent with no warning.** `unfilledPlaceholders()` finds
+`[…]` fill-ins. Steps in `GET/PUT/PATCH /sequences` carry `placeholders`, responses carry
+`warnings`; an enabled rule that starts such a sequence gets a warning on save; the step editor
+shows an amber "Still to fill in" box under each affected step and the save message repeats it.
+Not a block: the desk may really want brackets.
+
+**N15 – STOP moved the lead to "Interested / Hot".** The STOP opt-out ran, then the same message
+emitted `lead_replied`, so "replied → move" rules (FLOVAX: Interested / Hot) moved an opted-out
+lead to the hot list. A message that opts out no longer counts as a reply (`routes/inbound.ts`).
+Test `tests/stopNotReply.test.ts` (fails before).
+
+Commits: `4e4bd41` (N11), `78caa51` (N12–N14 server), `71f3b1e` (web), `324c701` (N15).
 
 ## 2026-12-04: follow-up reminders (F1)
 
