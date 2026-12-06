@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
-import { generateUlid, type InboundWire } from "@leaddesk/shared";
+import { displayMessageBody, generateUlid, sanitizeMessageBody, type InboundWire } from "@leaddesk/shared";
+import type { Db } from "../db.js";
 import { requireExtensionDevice } from "../auth.js";
 import { quietHoursCover, type DeskPolicy } from "../policy.js";
 import { applyInboundRules, type InboundRuleOutcome } from "../optOut.js";
@@ -36,6 +37,61 @@ export function cleanContactName(v: unknown): string | null {
   return t;
 }
 
+
+/** Our own send seen again within this window (same lead, same text) is an echo, not a reply. */
+export const ECHO_WINDOW_MS = 10 * 60_000;
+
+const normalizeForEcho = (t: string) => t.replace(/\s+/g, " ").trim();
+
+export function isUniqueViolation(err: unknown): boolean {
+  const e = err as { code?: unknown; message?: unknown } | null;
+  const text = `${String(e?.code ?? "")} ${String(e?.message ?? "")}`;
+  return /UNIQUE constraint failed|SQLITE_CONSTRAINT_UNIQUE/i.test(text);
+}
+
+export interface OutboundEcho {
+  id: string;
+  status: string;
+  body: string;
+  match: "wa_id" | "body";
+}
+
+/**
+ * N17: is this "incoming" WhatsApp message really one of our own sends coming back?
+ * Matches a queue row of the same lead by WhatsApp id (exact, or the same message key under
+ * the other true_/false_ prefix), or by the same text sent / being sent in the last 10 minutes.
+ */
+export async function findOutboundEcho(
+  db: Db,
+  input: { leadId: string; waMessageId: string; body: string; waTimestampMs: number; nowMs: number }
+): Promise<OutboundEcho | null> {
+  const byId = await db.prepare(
+    "SELECT id, status, body FROM outbound_queue WHERE wa_message_id = ? AND lead_id = ? LIMIT 1"
+  ).get(input.waMessageId, input.leadId) as { id: string; status: string; body: string } | undefined;
+  if (byId) return { ...byId, match: "wa_id" };
+  const key = /^(?:true|false)_[^_]+_(.{8,})$/.exec(input.waMessageId)?.[1];
+  if (key) {
+    const suffix = `_${key}`;
+    const byKey = await db.prepare(`
+      SELECT id, status, body FROM outbound_queue
+      WHERE lead_id = ? AND wa_message_id IS NOT NULL AND substr(wa_message_id, -?) = ?
+      LIMIT 1
+    `).get(input.leadId, suffix.length, suffix) as { id: string; status: string; body: string } | undefined;
+    if (byKey) return { ...byKey, match: "wa_id" };
+  }
+  const text = normalizeForEcho(input.body);
+  if (!text) return null;
+  const since = Math.min(input.waTimestampMs, input.nowMs) - ECHO_WINDOW_MS;
+  const recent = await db.prepare(`
+    SELECT id, status, body FROM outbound_queue
+    WHERE lead_id = ? AND status IN ('claimed', 'sent', 'needs_review')
+      AND COALESCE(sent_at, claimed_at, created_at) >= ?
+    ORDER BY COALESCE(sent_at, claimed_at, created_at) DESC
+    LIMIT 25
+  `).all(input.leadId, since) as Array<{ id: string; status: string; body: string }>;
+  const hit = recent.find((r) => normalizeForEcho(r.body) === text);
+  return hit ? { ...hit, match: "body" } : null;
+}
 
 // Rate limit: 120 per minute per device
 const deviceRateLimits = new Map<string, number[]>();
@@ -117,14 +173,17 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     const isLate = now - waTimestampMs > LIVE_WINDOW_MS;
     const contactName = cleanContactName((body as { contactName?: unknown }).contactName);
 
-    const textBody = (body.body ?? "").trim();
+    // N16: a base64 photo thumbnail (or any base64 file) is stored as "📷 Photo", never as
+    // text; anything over 4096 characters is clamped instead of being refused and lost.
+    const rawMediaType = (body as { mediaType?: unknown }).mediaType;
+    const sanitized = sanitizeMessageBody(
+      body.body ?? "",
+      typeof rawMediaType === "string" && /^[a-z_]{1,32}$/.test(rawMediaType) ? rawMediaType : null
+    );
+    const textBody = sanitized.body;
+    const mediaType = sanitized.mediaType;
     if (!textBody) {
       return reply.code(200).send({ stored: false, reason: "empty_body" });
-    }
-    if (textBody.length > 4096) {
-      return reply.code(400).send({
-        error: { code: "validation", message: "body must be at most 4096 characters.", details: {} },
-      });
     }
 
     const db = app.db;
@@ -146,7 +205,9 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const fromMe = Boolean(body.fromMe);
+    // N17: older extensions sent fromMe:false for our own messages (msg.fromMe was undefined);
+    // WhatsApp's own id still starts with "true_" for anything this account sent.
+    const fromMe = Boolean(body.fromMe) || body.waMessageId.startsWith("true_");
 
     // Identify contact information for lead resolution:
     let contactLid: string | null = null;
@@ -183,6 +244,66 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     }
     if (!contactLid && !contactJid && !contactPhoneUser) {
       return reply.code(200).send({ stored: false, reason: "unresolvable_contact" });
+    }
+
+    // N17: our own send coming back through the page (often flagged fromMe:false) is logged
+    // once as the outbound message and never counts as a customer reply. Checked before lead
+    // resolution so an echo cannot rename the lead either.
+    const knownLeadId = await findLeadIdForContact(db, contactLid, contactJid, contactPhoneUser);
+    if (knownLeadId) {
+      const echo = await findOutboundEcho(db, {
+        leadId: knownLeadId,
+        waMessageId: body.waMessageId,
+        body: textBody,
+        waTimestampMs,
+        nowMs: now,
+      });
+      if (echo) {
+        const linked = await db.prepare("SELECT id FROM message_log WHERE outbound_id = ? LIMIT 1").get(echo.id) as
+          | { id: string }
+          | undefined;
+        let messageId = linked?.id ?? null;
+        if (!linked) {
+          messageId = generateUlid("msg");
+          try {
+            await db.prepare(`
+              INSERT INTO message_log (
+                id, lead_id, direction, wa_message_id, body, from_jid, to_jid, from_me,
+                wa_timestamp, outbound_id, ai_state, ai_reason, created_at, media_type
+              ) VALUES (?, ?, 'outbound', ?, ?, ?, ?, 1, ?, ?, NULL, NULL, ?, ?)
+            `).run(
+              messageId,
+              knownLeadId,
+              body.waMessageId,
+              echo.body,
+              fromMe ? body.fromJid : body.toJid,
+              fromMe ? body.toJid : body.fromJid,
+              waTimestampMs,
+              echo.id,
+              now,
+              mediaType
+            );
+          } catch (err) {
+            if (!isUniqueViolation(err)) throw err;
+            messageId = null;
+          }
+        }
+        request.log.info(
+          { leadId: knownLeadId, outboundId: echo.id, match: echo.match, flaggedFromMe: Boolean(body.fromMe) },
+          "desk.inbound.outbound_echo"
+        );
+        return reply.code(200).send({
+          stored: Boolean(messageId && !linked),
+          duplicate: Boolean(linked),
+          echo: true,
+          reason: "outbound_echo",
+          messageId,
+          leadId: knownLeadId,
+          aiState: null,
+          aiReason: null,
+          outboundId: echo.id,
+        });
+      }
     }
 
     // Lead resolution: match by lid, then jid, then E.164; create the lead otherwise.
@@ -296,7 +417,12 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     const leadId = resolved.leadId;
     let leadRow = resolved.leadRow;
 
+    const msgId = generateUlid("msg");
+
     // STOP / opt-in keywords and "a reply stops the drip" (customer messages only).
+    // N17: the message row and everything it triggers commit together. Before, the rules ran
+    // in their own transaction first, so a stop stuck even when the message itself was then
+    // refused (duplicate WhatsApp id) — the drip ended on a "reply" that was never stored.
     let ruleOutcome: InboundRuleOutcome = null;
     if (!fromMe) {
       // SELECT * (not named columns): a desk_policy column missing on this database must not
@@ -304,45 +430,87 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       // fall back to the defaults in applyInboundRules.
       const rulePolicy = await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as
         { opt_out_keywords?: string; opt_in_keywords?: string; stop_sequence_on_reply?: number } | undefined;
+      let inserted = false;
       try {
-        ruleOutcome = await applyInboundRules(db, {
-          leadId,
-          text: textBody,
-          waTimestampMs,
-          nowMs: now,
-          policy: rulePolicy ?? {},
+        inserted = await db.transaction(async () => {
+          const dup = await db.prepare("SELECT id FROM message_log WHERE wa_message_id = ?").get(body.waMessageId);
+          if (dup) return false;
+          await db.prepare(`
+            INSERT INTO message_log (
+              id, lead_id, direction, wa_message_id, body, from_jid, to_jid, from_me,
+              wa_timestamp, outbound_id, ai_state, ai_reason, created_at, media_type
+            ) VALUES (?, ?, 'inbound', ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, ?, ?)
+          `).run(msgId, leadId, body.waMessageId, textBody, body.fromJid, body.toJid, waTimestampMs, now, mediaType);
+          try {
+            ruleOutcome = await applyInboundRules(db, {
+              leadId,
+              text: textBody,
+              waTimestampMs,
+              nowMs: now,
+              policy: rulePolicy ?? {},
+            });
+          } catch (err) {
+            // Still store the message; the failure is logged so it can be fixed.
+            request.log.error({ err, leadId }, "desk.inbound.rules_failed");
+          }
+          // Automation: replied_at on the enrollment, close a no-reply wait, lead_replied event.
+          // Uses the timestamps from before this message moves last_inbound_at forward.
+          // A STOP is not a "reply": it must not fire "replied" rules (e.g. move to Interested /
+          // Hot, bug N15). The opt-out already stopped the lead's sequence and cancelled its queue.
+          if (!resolved.created && ruleOutcome !== "opted_out") {
+            await onCustomerMessage(db, {
+              id: leadId,
+              last_inbound_at: resolved.leadRow?.last_inbound_at ?? null,
+              last_outbound_at: resolved.leadRow?.last_outbound_at ?? null,
+            }, waTimestampMs, now);
+          }
+          return true;
         });
       } catch (err) {
-        // Still store the message; the failure is logged so it can be fixed.
-        request.log.error({ err, leadId }, "desk.inbound.rules_failed");
+        if (!isUniqueViolation(err)) throw err;
+        inserted = false; // the same WhatsApp message landed in parallel; nothing above committed
+      }
+      if (!inserted) {
+        const existingRow = await db.prepare("SELECT * FROM message_log WHERE wa_message_id = ?").get(body.waMessageId) as any;
+        return reply.code(200).send({
+          stored: true,
+          duplicate: true,
+          messageId: existingRow?.id ?? null,
+          leadId: existingRow?.lead_id ?? leadId,
+          aiState: existingRow?.ai_state ?? null,
+          aiReason: existingRow?.ai_reason ?? null,
+          outboundId: existingRow?.outbound_id ?? null,
+        });
       }
       if (ruleOutcome) {
         leadRow = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as any;
       }
-      // Automation: replied_at on the enrollment, close a no-reply wait, lead_replied event.
-      // Uses the timestamps from before this message moves last_inbound_at forward.
-      // A STOP is not a "reply": it must not fire "replied" rules (e.g. move to Interested / Hot,
-      // bug N15). The opt-out already stopped the lead's sequence and cancelled its queue.
-      if (!resolved.created && ruleOutcome !== "opted_out") {
-        await onCustomerMessage(db, {
-          id: leadId,
-          last_inbound_at: resolved.leadRow?.last_inbound_at ?? null,
-          last_outbound_at: resolved.leadRow?.last_outbound_at ?? null,
-        }, waTimestampMs, now);
-      }
       scheduleDrain(db);
     }
 
-    const msgId = generateUlid("msg");
-
     // fromMe handling: direction 'outbound', ai_state null, do not call model
     if (fromMe) {
+      try {
       await db.prepare(`
         INSERT INTO message_log (
           id, lead_id, direction, wa_message_id, body, from_jid, to_jid, from_me,
-          wa_timestamp, outbound_id, ai_state, ai_reason, created_at
-        ) VALUES (?, ?, 'outbound', ?, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?)
-      `).run(msgId, leadId, body.waMessageId, textBody, body.fromJid, body.toJid, waTimestampMs, now);
+          wa_timestamp, outbound_id, ai_state, ai_reason, created_at, media_type
+        ) VALUES (?, ?, 'outbound', ?, ?, ?, ?, 1, ?, NULL, NULL, NULL, ?, ?)
+      `).run(msgId, leadId, body.waMessageId, textBody, body.fromJid, body.toJid, waTimestampMs, now, mediaType);
+      } catch (err) {
+        if (!isUniqueViolation(err)) throw err;
+        // The send ack logged this WhatsApp id at the same moment: one row is enough.
+        const existingRow = await db.prepare("SELECT * FROM message_log WHERE wa_message_id = ?").get(body.waMessageId) as any;
+        return reply.code(200).send({
+          stored: true,
+          duplicate: true,
+          messageId: existingRow?.id ?? null,
+          leadId: existingRow?.lead_id ?? leadId,
+          aiState: null,
+          aiReason: null,
+          outboundId: existingRow?.outbound_id ?? null,
+        });
+      }
 
       await db.prepare("UPDATE lead SET last_outbound_at = MAX(COALESCE(last_outbound_at, 0), ?), updated_at = ? WHERE id = ?").run(
         waTimestampMs,
@@ -431,12 +599,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
 
     // If decision is to skip: store message with ai_state = 'skipped'
     if (skipReason) {
-      await db.prepare(`
-        INSERT INTO message_log (
-          id, lead_id, direction, wa_message_id, body, from_jid, to_jid, from_me,
-          wa_timestamp, outbound_id, ai_state, ai_reason, created_at
-        ) VALUES (?, ?, 'inbound', ?, ?, ?, ?, 0, ?, NULL, 'skipped', ?, ?)
-      `).run(msgId, leadId, body.waMessageId, textBody, body.fromJid, body.toJid, waTimestampMs, skipReason, now);
+      await db.prepare("UPDATE message_log SET ai_state = 'skipped', ai_reason = ? WHERE id = ?").run(skipReason, msgId);
 
       await db.prepare("UPDATE lead SET last_inbound_at = MAX(COALESCE(last_inbound_at, 0), ?), updated_at = ? WHERE id = ?").run(
         waTimestampMs,
@@ -458,13 +621,6 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     // Step 5: Compare-and-set to 'pending' and increment ai_hourly_counter
     const hourUtc = new Date(now).toISOString().slice(0, 13);
     const casSucceeded = await db.transaction(async () => {
-      await db.prepare(`
-        INSERT INTO message_log (
-          id, lead_id, direction, wa_message_id, body, from_jid, to_jid, from_me,
-          wa_timestamp, outbound_id, ai_state, ai_reason, created_at
-        ) VALUES (?, ?, 'inbound', ?, ?, ?, ?, 0, ?, NULL, NULL, NULL, ?)
-      `).run(msgId, leadId, body.waMessageId, textBody, body.fromJid, body.toJid, waTimestampMs, now);
-
       const updateRes = await db
         .prepare("UPDATE message_log SET ai_state = 'pending' WHERE id = ? AND ai_state IS NULL")
         .run(msgId);
@@ -511,7 +667,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
           "SELECT from_me, body FROM message_log WHERE lead_id = ? AND id != ? ORDER BY created_at DESC, id DESC LIMIT 12"
         )
         .all(leadId, msgId) as Array<{ from_me: number; body: string }>
-    ).reverse();
+    ).reverse().map((m) => ({ ...m, body: displayMessageBody(m.body) }));
 
     const userPrompt = buildUserPrompt({
       leadDisplayName: leadRow.display_name,
@@ -725,3 +881,20 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     }
   });
 };
+
+/** Read-only lookup of an existing lead for this contact (same order as lead resolution). */
+async function findLeadIdForContact(
+  db: Db,
+  contactLid: string | null,
+  contactJid: string | null,
+  contactPhoneUser: string | null
+): Promise<string | null> {
+  let row: { lead_id: string } | undefined;
+  if (contactLid) row = await db.prepare("SELECT lead_id FROM phone_identity WHERE wa_lid = ?").get(contactLid) as any;
+  if (!row && contactJid) row = await db.prepare("SELECT lead_id FROM phone_identity WHERE wa_jid = ?").get(contactJid) as any;
+  if (!row && contactPhoneUser) {
+    row = await db.prepare("SELECT lead_id FROM phone_identity WHERE e164 = ? OR e164 = ?")
+      .get(`+${contactPhoneUser}`, contactPhoneUser) as any;
+  }
+  return row?.lead_id ?? null;
+}
