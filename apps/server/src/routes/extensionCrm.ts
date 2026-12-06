@@ -17,7 +17,7 @@ import {
   updateLead,
   type Result,
 } from "../crm.js";
-import { enrollLeadInSequence } from "./sequences.js";
+import { enrollLeadInSequence, parseStartAtStep } from "./sequences.js";
 import { scheduleDrain } from "../automation.js";
 
 function sendFailure(reply: FastifyReply, result: Extract<Result<unknown>, { ok: false }>) {
@@ -66,19 +66,25 @@ export const extensionCrmRoutes: FastifyPluginAsync = async (app) => {
     return reply.code(200).send({ lead: await getLeadCard(app.db, leadId) });
   });
 
-  // POST /extension/crm/leads/:leadId/enroll { sequenceId }
+  // POST /extension/crm/leads/:leadId/enroll { sequenceId, startAtStep? }
   app.post("/extension/crm/leads/:leadId/enroll", async (request, reply) => {
     await requireExtensionDevice(request, reply);
     const { leadId } = request.params as { leadId: string };
-    const body = (request.body ?? {}) as { sequenceId?: unknown };
+    const body = (request.body ?? {}) as { sequenceId?: unknown; startAtStep?: unknown };
     if (typeof body.sequenceId !== "string" || !body.sequenceId) {
       return reply.code(400).send({
         error: { code: "validation", message: "sequenceId is required.", details: {} },
       });
     }
+    const startAt = parseStartAtStep(body.startAtStep);
+    if (startAt === "invalid") {
+      return reply.code(400).send({
+        error: { code: "validation", message: "startAtStep must be a whole number from 1.", details: {} },
+      });
+    }
     const headerKey = request.headers["idempotency-key"];
     const key = typeof headerKey === "string" && headerKey ? headerKey : randomUUID();
-    const result = await enrollLeadInSequence(app.db, body.sequenceId, leadId, `ext:${key}`);
+    const result = await enrollLeadInSequence(app.db, body.sequenceId, leadId, `ext:${key}`, { startAtPosition: startAt });
     if (result.code >= 400) return reply.code(result.code).send(result.body);
     return reply.code(result.code).send({ enrollment: result.body, lead: await getLeadCard(app.db, leadId) });
   });

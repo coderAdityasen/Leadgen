@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { runText, type RunItem } from "../automationRules.js";
 import { apiRequest } from "../api.js";
 import { useRouter } from "../router.js";
-import { generateUlid } from "@leaddesk/shared";
+import { displayMessageBody, generateUlid } from "@leaddesk/shared";
 
 interface Stage {
   id: string;
@@ -28,10 +28,17 @@ interface LeadEnrollment {
   stoppedAt: string | null;
   /** Every step sent; waiting to see if the lead replies before a "no reply" rule runs. */
   waitingForReplyUntil?: string | null;
+  /** N18: why it ended ('replied', 'opted_out', ...); older servers omit these. */
+  stopReason?: string | null;
+  stepsSent?: number;
+  totalSteps?: number;
+  summary?: string;
 }
 
 interface LeadMessage {
   id: string;
+  /** N16: "image", "sticker", ... for media (body is then a placeholder like "📷 Photo"). */
+  mediaType?: string | null;
   direction: "inbound" | "outbound";
   body: string;
   fromMe: boolean;
@@ -189,6 +196,8 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   const [enrollments, setEnrollments] = useState<LeadEnrollment[]>([]);
   const [selectedSeqId, setSelectedSeqId] = useState("");
   const [enrolling, setEnrolling] = useState(false);
+  /** Re-enroll helper: 1 = from the start, 2 = skip step 1 (e.g. Day 0 already sent). */
+  const [startAtStep, setStartAtStep] = useState(1);
   const [ruleRuns, setRuleRuns] = useState<RunItem[]>([]);
   const [timelineMessages, setTimelineMessages] = useState<LeadMessage[]>([]);
   const [notesError, setNotesError] = useState<string | null>(null);
@@ -476,8 +485,9 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       await apiRequest(`/api/v1/sequences/${selectedSeqId}/enrollments`, {
         method: "POST",
         headers: { "Idempotency-Key": idempotencyKey },
-        body: JSON.stringify({ leadId }),
+        body: JSON.stringify(startAtStep > 1 ? { leadId, startAtStep } : { leadId }),
       });
+      setStartAtStep(1);
       loadLead();
     } catch (err: unknown) {
       alert((err as { message?: string }).message || "Failed to enroll lead");
@@ -485,6 +495,23 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       setEnrolling(false);
     }
   };
+
+  // N18: newest enrollment that ended, shown when nothing is running (list is newest first).
+  const lastEnded =
+    !enrollments.some((e) => e.status === "active") && enrollments[0] && enrollments[0].status !== "active"
+      ? enrollments[0]
+      : null;
+  const resumeAt =
+    lastEnded &&
+    lastEnded.status !== "completed" &&
+    !["opted_out", "do_not_message", "archived"].includes(lastEnded.stopReason ?? "") &&
+    typeof lastEnded.stepsSent === "number" &&
+    typeof lastEnded.totalSteps === "number" &&
+    lastEnded.stepsSent + 1 >= 2 &&
+    lastEnded.stepsSent + 1 <= lastEnded.totalSteps
+      ? lastEnded.stepsSent + 1
+      : null;
+  const selectedStepCount = sequences.find((s) => s.id === selectedSeqId)?.stepCount ?? 0;
 
   const handleCancelEnrollment = async (enrId: string) => {
     if (!confirm("Cancel sequence enrollment? Any queued or needs_approval step will be aborted.")) return;
@@ -854,6 +881,30 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                     </div>
                   ))}
               </div>
+            ) : lastEnded ? (
+              // N18: the drip stopped (lead replied, STOP, ...) — say so instead of showing nothing.
+              <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40">
+                <div className="font-bold text-sm text-slate-900 dark:text-white">{lastEnded.sequenceName}</div>
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold mt-1 ${
+                    lastEnded.status === "completed"
+                      ? "bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-200"
+                      : "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                  }`}
+                >
+                  {lastEnded.summary ?? (lastEnded.status === "completed" ? "Completed" : "Stopped")}
+                </span>
+                {lastEnded.stoppedAt && (
+                  <span className="text-xs text-slate-500 dark:text-slate-400 ml-2">
+                    {new Date(lastEnded.stoppedAt).toLocaleString()}
+                  </span>
+                )}
+                {resumeAt && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 m-0 mt-2">
+                    To continue, pick this sequence below and start at step {resumeAt}.
+                  </p>
+                )}
+              </div>
             ) : null}
             {/* A lead only waiting for a reply can be put in another sequence (that ends the wait). */}
             {!enrollments.some((e) => e.status === "active" && !e.waitingForReplyUntil) && (
@@ -863,10 +914,13 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                     No active sequences with steps available.
                   </p>
                 ) : (
-                  <form onSubmit={handleEnroll} className="flex gap-2 items-center">
+                  <form onSubmit={handleEnroll} className="flex gap-2 items-center flex-wrap">
                     <select
                       value={selectedSeqId}
-                      onChange={(e) => setSelectedSeqId(e.target.value)}
+                      onChange={(e) => {
+                        setSelectedSeqId(e.target.value);
+                        setStartAtStep(1);
+                      }}
                       className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-colors"
                     >
                       {sequences
@@ -877,6 +931,21 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                           </option>
                         ))}
                     </select>
+                    {selectedStepCount > 1 && (
+                      <select
+                        value={startAtStep}
+                        onChange={(e) => setStartAtStep(Number(e.target.value))}
+                        aria-label="Start at step"
+                        title="Start later in the sequence (the chosen step goes out now)"
+                        className="px-2 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs"
+                      >
+                        {Array.from({ length: selectedStepCount }, (_, i) => i + 1).map((n) => (
+                          <option key={n} value={n}>
+                            {n === 1 ? "From step 1" : `From step ${n}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     <button
                       type="submit"
                       className="btn btn-primary text-xs px-4 py-2 font-medium rounded-lg whitespace-nowrap"
@@ -1136,7 +1205,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                       <div className="text-xs font-semibold mb-1 opacity-75">
                         {msg.direction === "inbound" ? "Customer" : "Lead Desk"}
                       </div>
-                      <p className="whitespace-pre-wrap font-sans m-0">{msg.body}</p>
+                      <p className="whitespace-pre-wrap break-words font-sans m-0">{displayMessageBody(msg.body, msg.mediaType)}</p>
                       <div className="flex items-center justify-end gap-1 mt-1 text-[10px] opacity-70">
                         <span>
                           {new Date(msg.waTimestamp).toLocaleString([], {

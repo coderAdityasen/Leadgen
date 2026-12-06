@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api.js";
 import { Link } from "../router.js";
+import { displayMessageBody } from "@leaddesk/shared";
 
 interface MessageItem {
   id: string;
@@ -8,6 +9,8 @@ interface MessageItem {
   direction: "inbound" | "outbound";
   waMessageId: string | null;
   body: string;
+  /** N16: media type when the message was a photo / sticker / ... (body is a placeholder). */
+  mediaType?: string | null;
   fromMe: boolean;
   waTimestamp: string;
   aiState: "pending" | "drafted" | "skipped" | "failed" | null;
@@ -177,8 +180,8 @@ export function LogView() {
                         <span className="text-xs text-slate-400">—</span>
                       )}
                     </td>
-                    <td className="px-5 py-4 text-sm font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap max-w-md leading-relaxed">
-                      {m.body}
+                    <td className="px-5 py-4 text-sm font-mono text-slate-800 dark:text-slate-200 whitespace-pre-wrap break-words max-w-md leading-relaxed">
+                      {displayMessageBody(m.body, m.mediaType)}
                     </td>
                     <td className="px-5 py-4 whitespace-nowrap">
                       {m.aiState ? (

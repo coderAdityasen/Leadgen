@@ -13,6 +13,7 @@ import {
   InboundBuffer,
   BACKFILL_MAX_CHATS,
   BACKFILL_MESSAGES_PER_CHAT,
+  describeWaMessage,
 } from "@leaddesk/shared";
 
 if (location.origin === "https://web.whatsapp.com") {
@@ -166,7 +167,12 @@ async function initBridge(port: MessagePort) {
     const waMessageId = readWaMessageId(msg);
     if (!waMessageId) return null;
 
-    const chatJid = serializedWid(msg.chat) || serializedWid(msg.from) || serializedWid(msg.id?.remote);
+    // N17: msg.fromMe can be undefined on wa-js models; msg.id.fromMe is the reliable flag.
+    // Our own sends must reach the server as fromMe (logged as outbound, never as a reply).
+    const described = describeWaMessage(msg);
+    const fromMe = described.fromMe;
+    const chatJid =
+      serializedWid(msg.chat) || serializedWid(msg.id?.remote) || serializedWid(fromMe ? msg.to : msg.from);
     if (!chatJid) return null;
 
     const chatKind = classifyChatKind(chatJid);
@@ -178,11 +184,10 @@ async function initBridge(port: MessagePort) {
     // (slower) contact lookups below.
     if (inboundGate({ nowMs: Date.now(), waTimestampMs, readyAtMs: 0, streamMode: null }) === "drop") return null;
 
-    const rawBody = typeof msg.body === "string" ? msg.body : typeof msg.caption === "string" ? msg.caption : "";
-    const body = rawBody.trim();
-    if (body.length < 1 || body.length > 4096) return null;
-
-    const fromMe = Boolean(msg.fromMe);
+    // N16: photos / stickers carry a base64 thumbnail in msg.body. Send "📷 Photo" + caption and
+    // the type instead; long text is clamped (not dropped).
+    const body = described.body;
+    if (body.length < 1) return null;
 
     let senderLid: string | null = null;
     let senderJid: string | null = null;
@@ -213,6 +218,7 @@ async function initBridge(port: MessagePort) {
       waTimestampMs,
       chatKind,
       contactName: readContactName(msg, fromMe),
+      mediaType: described.mediaType,
     };
   }
 

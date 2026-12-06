@@ -13,6 +13,69 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | A1–A3 | Automation rules (Claude's spec, corrected in `AUTOMATION.md`): engine, Automations page, existing screens | ✅ |
 | F1 | Follow-up reminders: date + note per lead, today's call list, overdue count, board filter (2026-12-04 complaint) | ✅ |
 | N11–N15 | Live schema drift heal (Settings 500, STOP/inbound broken), editable in-use sequences, greeting/placeholder fixes, STOP ≠ reply | ✅ |
+| N16–N18 | Own message echo ≠ reply (drips stopped on Day 0), photos logged as base64, stopped sequences invisible; re-enroll at a later step | ✅ |
+
+## 2026-12-06: live message-log fixes (N16–N18)
+
+Found on the live account on 2026-12-06 (read-only): every enrollment that day stopped within
+seconds of its Day 0 message, Sarthak was moved to Interested / Hot by "replied" rules, the lead
+pages showed no sequence after refresh, and an unsaved number's 7 photos were logged as
+"/9j/4AAQSkZJRg…" text.
+
+**N17 – our own message counted as the customer's reply (priority).** The page bridge read
+`msg.fromMe`, which wa-js leaves undefined on many models (`msg.id.fromMe` is the reliable flag),
+so our own Day 0 send came back to `/extension/inbound` as `fromMe:false`. When that echo beat the
+send ack, it was stored as an inbound message, `stop_sequence_on_reply` stopped the drip
+("replied") and `lead_replied` rules moved the lead. Also, `applyInboundRules` committed in its own
+transaction *before* the message insert, so a stop stuck even when the insert then failed.
+* Extension (`page-bridge.ts`, shared `describeWaMessage`): fromMe = `msg.id.fromMe` ||
+  `msg.fromMe` || id starts with `true_`; chat jid for our own messages uses `to`, not `from`.
+* Server (`routes/inbound.ts`): a WhatsApp id starting `true_` is ours whatever the flag says.
+  Before lead resolution (so an echo cannot rename the lead) `findOutboundEcho()` matches the
+  lead's queue rows by WhatsApp id (exact, or the same message key under the other
+  `true_`/`false_` prefix) or by the same text claimed/sent in the last 10 minutes. An echo is
+  logged once as the outbound message (linked to the queue row) or ignored if already logged —
+  never as inbound, never through STOP/reply rules. Response `{ echo: true, reason: "outbound_echo" }`.
+* The message row, STOP/opt-in/reply-stops-drip rules and the replied handling now commit in one
+  transaction; a duplicate/unique conflict or any failure leaves no stop behind (the extension
+  retries 5xx). The skip / AI paths update that row instead of inserting.
+* Send ack (`extensionOutbound.ts`) links an earlier echo row instead of logging the send twice.
+* Not changed: live data. Sarthak / Lakshya stay stopped until re-enrolled by the owner.
+
+**N18 – a stopped sequence disappeared.** The board, the extension card and the lead page showed
+only `status = 'active'`, and `/enrollments` did not return `stop_reason`, so a drip stopped by N17
+looked like it was never assigned.
+* `GET /enrollments`: `stopReason`, `completedAt`, `stepNumber`, `stepsSent`, `totalSteps`, `summary`
+  (shared `enrollmentSummaryText`: "Stopped after step 1 of 8 — lead replied", "Opted out — lead
+  sent STOP", "Completed — all 3 steps sent", "Cancelled by you", …).
+* Lead cards (`crm.ts` → web board, extension board / contact): `lastEnrollment` = newest ended
+  enrollment when nothing runs. Migration 015: index `sequence_enrollment(lead_id, started_at)`.
+* Web lead page: last-drip box with the reason; board: reason + "Resume at step N"; extension
+  panel: reason callout + "Resume at step N"; chat list tag "Sequence stopped".
+
+**Re-enroll helper.** `startAtStep` (1-based) on `POST /sequences/:id/enrollments` and
+`POST /extension/crm/leads/:id/enroll`: the chosen step goes out now (quiet hours / caps still
+apply), later steps keep their delays; 400 `invalid_step` if the sequence has no such step. Web lead
+page: "From step N" select next to Enroll. (Not run on live.)
+
+**N16 – photos logged as base64.** For image / sticker messages wa-js keeps a base64 thumbnail in
+`msg.body` (caption separate), and the bridge sent it as the text. Over 4096 characters the server
+returned 400, so bigger photos were silently lost.
+* Extension: media is sent as type + caption ("📷 Photo Is this in stock?", "🏷️ Sticker",
+  "🎤 Voice message", "📄 Document quote.pdf", …) with `mediaType`; long text is clamped, not dropped.
+* Server: `sanitizeMessageBody` turns any base64-looking body (`/9j/`, `iVBOR`, `data:…;base64`,
+  long mixed-case base64) into the placeholder before the length check; >4096 is clamped, not 400.
+  Migration 014: `message_log.media_type` (no backfill of old rows). `GET /messages` returns
+  `mediaType` and shows legacy base64 rows as "📷 Photo"; the AI prompt history does the same.
+* Web LogView / lead thread render the placeholder for legacy rows.
+
+Tests: `outboundEcho.test.ts` (echo before/after ack, prefix swap, real reply still stops,
+typed-on-phone, concurrent duplicate, atomic rollback), `mediaBody.test.ts`,
+`enrollmentHistory.test.ts`; fake-WhatsApp e2e: same text echoed back as `fromMe:false` keeps the
+drip running, a real reply then stops it with the reason.
+
+Known limits: a customer who pastes our exact text back within 10 minutes is treated as an echo;
+old base64 rows are cleaned only when shown (not rewritten).
 
 ## 2026-12-04: live-account fixes after the FLOVAX setup (N11–N15)
 

@@ -148,8 +148,14 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
       }
 
       // Insert message_log if wa id is new
-      const existingLog = await db.prepare("SELECT id FROM message_log WHERE wa_message_id = ?").get(waMessageId);
-      if (!existingLog) {
+      // N17: the page may have reported this send already (as an echo, possibly under another
+      // id); link that row instead of logging the message twice.
+      const existingLog = await db.prepare(
+        "SELECT id FROM message_log WHERE wa_message_id = ? OR outbound_id = ? LIMIT 1"
+      ).get(waMessageId, outboundId) as { id: string } | undefined;
+      if (existingLog) {
+        await db.prepare("UPDATE message_log SET outbound_id = ? WHERE id = ? AND outbound_id IS NULL").run(outboundId, existingLog.id);
+      } else {
         const msgId = generateUlid("msg");
         const ownJid = device.wa_jid || "operator@c.us";
         await db.prepare(`

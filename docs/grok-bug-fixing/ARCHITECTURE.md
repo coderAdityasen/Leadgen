@@ -189,6 +189,18 @@ Full design and as-built notes: `AUTOMATION.md`.
   sequence is saved or started by a rule.
 * A STOP is not a reply for automation (`lead_replied` is not emitted for an opt-out message).
 
+## Inbound echo guard, media placeholders, ended sequences N16–N18 (done, 2026-12-06)
+
+* Inbound order in `routes/inbound.ts`: validate → `sanitizeMessageBody` (base64 → "📷 Photo",
+  clamp 4096) → dedupe by WhatsApp id → `fromMe` (flag or `true_` id) → read-only lead lookup +
+  `findOutboundEcho` (our send coming back = outbound log row, stop) → lead resolution →
+  ONE transaction: insert inbound row (`ai_state` NULL) + `applyInboundRules` + `onCustomerMessage`
+  → AI decision updates that row. Rules never run for a message that is not stored.
+* Shared helpers: `packages/shared/src/media.ts` (`describeWaMessage`, `sanitizeMessageBody`,
+  `displayMessageBody`), `enrollment.ts` (`enrollmentSummaryText`).
+* Lead cards carry `lastEnrollment` (newest ended enrollment when none is active);
+  `GET /enrollments` returns `stopReason` / `summary`. `startAtStep` re-enrolls at a later step.
+
 ## Test plan
 
 | Layer | How |

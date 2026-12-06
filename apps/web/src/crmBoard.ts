@@ -54,6 +54,18 @@ export interface LeadCard {
     stepNumber: number | null;
     totalSteps: number;
   } | null;
+  /** N18: latest ended sequence (stopped / completed) when none is running. */
+  lastEnrollment?: {
+    id: string;
+    sequenceId: string;
+    sequenceName: string;
+    status: string;
+    stopReason: string | null;
+    stoppedAt: string | null;
+    stepsSent: number;
+    totalSteps: number;
+    summary: string;
+  } | null;
   nextMessage: {
     outboundId: string;
     kind: string;
@@ -261,7 +273,8 @@ export function useMediaQuery(query: string): boolean {
 
 export interface BoardActions {
   patch: (lead: LeadCard, changes: LeadPatch) => Promise<boolean>;
-  startSequence: (lead: LeadCard, sequenceId: string) => Promise<void>;
+  /** startAtStep (1-based) resumes later in the sequence (re-enroll after a stop). */
+  startSequence: (lead: LeadCard, sequenceId: string, startAtStep?: number) => Promise<void>;
   stopSequence: (lead: LeadCard) => Promise<void>;
   schedule: (lead: LeadCard, body: string, dueAtIso: string, idempotencyKey: string) => Promise<string | null>;
   copy: (text: string, label: string) => void;

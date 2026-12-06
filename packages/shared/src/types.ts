@@ -29,6 +29,8 @@ export type InboundObserved = {
   contactName?: string | null;
   /** True when the bridge picked this up late (startup buffer or unread backfill), not live. */
   backfill?: boolean;
+  /** WhatsApp type for media ("image", "sticker", ...); null / missing for plain text. */
+  mediaType?: string | null;
 };
 
 export type ActiveChatKind = "direct" | "group" | "broadcast" | "other";
@@ -116,4 +118,6 @@ export type InboundWire = {
   contactName?: string | null;
   /** Message was delivered late by the bridge (startup buffer / backfill). */
   backfill?: boolean;
+  /** WhatsApp type for media ("image", "sticker", ...); null / missing for plain text. */
+  mediaType?: string | null;
 };
