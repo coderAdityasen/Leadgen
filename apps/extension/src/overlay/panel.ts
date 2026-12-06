@@ -294,6 +294,35 @@ function renderLead(s: OverlayState, a: PanelActions, lead: CrmLeadCard): Child[
     );
   } else {
     const sequences = (s.contact?.sequences ?? []).filter((q) => q.enabled && q.stepCount > 0);
+    // N18: a drip that stopped (lead replied, STOP, ...) shows why, with a resume button.
+    const last = lead.lastEnrollment ?? null;
+    if (last) {
+      const resumeAt =
+        last.status !== "completed" &&
+        !["opted_out", "do_not_message", "archived"].includes(last.stopReason ?? "") &&
+        last.stepsSent + 1 >= 2 &&
+        last.stepsSent + 1 <= last.totalSteps &&
+        sequences.some((q) => q.id === last.sequenceId)
+          ? last.stepsSent + 1
+          : null;
+      const box = h(
+        "div",
+        { class: "callout" },
+        h("div", { class: "v" }, last.sequenceName),
+        h("div", { class: "k" }, last.summary),
+        last.stoppedAt ? h("div", { class: "k" }, formatWhen(last.stoppedAt)) : null
+      );
+      seqChildren.push(box);
+      if (resumeAt && !lead.doNotMessage) {
+        seqChildren.push(
+          h(
+            "button",
+            { class: "btn sm", disabled: busy, onClick: () => a.resumeSequence(last.sequenceId, resumeAt) },
+            s.busy === "enroll" ? "Starting…" : `Resume at step ${resumeAt} (sends now)`
+          )
+        );
+      }
+    }
     if (sequences.length === 0) {
       seqChildren.push(h("div", { class: "muted" }, "No sequence running. Create an enabled sequence in the dashboard to start one here."));
     } else {

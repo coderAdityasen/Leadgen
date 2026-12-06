@@ -325,7 +325,10 @@ function buildCrmCall(req: CrmRequest): CrmCall | string {
       return {
         method: "POST",
         path: `${CRM_BASE}/leads/${id}/enroll`,
-        body: { sequenceId: p["sequenceId"] },
+        body:
+          typeof p["startAtStep"] === "number" && Number.isInteger(p["startAtStep"]) && p["startAtStep"] > 1
+            ? { sequenceId: p["sequenceId"], startAtStep: p["startAtStep"] }
+            : { sequenceId: p["sequenceId"] },
         headers: key && /^[A-Za-z0-9_-]+$/.test(key) ? { "Idempotency-Key": key } : undefined,
       };
     }

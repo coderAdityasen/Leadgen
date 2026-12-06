@@ -21,7 +21,7 @@ describe("SQLite schema and migrations (PR 2)", () => {
     // First boot
     const db1 = await openDb({ path: tempDbPath });
     const applied1 = await db1.prepare("SELECT version FROM schema_migration ORDER BY version ASC").all() as { version: number }[];
-    expect(applied1.length).toBe(14);
+    expect(applied1.length).toBe(15);
     expect(applied1[0]?.version).toBe(1);
     expect(applied1[1]?.version).toBe(2);
 
@@ -63,7 +63,7 @@ describe("SQLite schema and migrations (PR 2)", () => {
     expect(count).toBe(0); // 0 new migrations run on second boot
 
     const applied2 = (await db2.prepare("SELECT version FROM schema_migration ORDER BY version ASC").all()) as { version: number }[];
-    expect(applied2.length).toBe(14);
+    expect(applied2.length).toBe(15);
 
     await db2.close();
   });

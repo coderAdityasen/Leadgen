@@ -65,6 +65,18 @@ export interface CrmLeadCard {
     stepNumber: number | null;
     totalSteps: number;
   } | null;
+  /** Latest ended sequence (stopped / completed / cancelled) when none is running; older servers omit it. */
+  lastEnrollment?: {
+    id: string;
+    sequenceId: string;
+    sequenceName: string;
+    status: string;
+    stopReason: string | null;
+    stoppedAt: string | null;
+    stepsSent: number;
+    totalSteps: number;
+    summary: string;
+  } | null;
   nextMessage: {
     outboundId: string;
     kind: string;

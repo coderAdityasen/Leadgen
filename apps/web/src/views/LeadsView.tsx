@@ -365,14 +365,16 @@ export function LeadsView() {
           return false;
         }
       },
-      startSequence: async (lead, sequenceId) => {
+      startSequence: async (lead, sequenceId, startAtStep) => {
         try {
           await apiRequest(`/api/v1/sequences/${sequenceId}/enrollments`, {
             method: "POST",
             headers: { "Idempotency-Key": newIdempotencyKey() },
-            body: JSON.stringify({ leadId: lead.id }),
+            body: JSON.stringify(startAtStep && startAtStep > 1 ? { leadId: lead.id, startAtStep } : { leadId: lead.id }),
           });
-          toast("success", `Sequence started for ${lead.displayName}.`);
+          toast("success", startAtStep && startAtStep > 1
+            ? `Sequence resumed at step ${startAtStep} for ${lead.displayName}.`
+            : `Sequence started for ${lead.displayName}.`);
           await loadBoard(true);
         } catch (err) {
           toast("error", `Couldn't start sequence: ${errorText(err)}`);

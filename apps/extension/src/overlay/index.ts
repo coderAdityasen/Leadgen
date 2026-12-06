@@ -440,6 +440,16 @@ function createOverlay(host: OverlayHost): OverlayController {
         if (ok) state.selectedSequenceId = "";
       });
     },
+    resumeSequence(sequenceId, startAtStep) {
+      const lead = state.contact?.lead;
+      if (!lead) return;
+      void mutate("enroll", "enroll", {
+        leadId: lead.id,
+        sequenceId,
+        startAtStep,
+        idempotencyKey: newIdempotencyKey(),
+      });
+    },
     cancelEnrollment() {
       const lead = state.contact?.lead;
       if (!lead) return;

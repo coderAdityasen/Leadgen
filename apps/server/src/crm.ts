@@ -4,7 +4,7 @@
  */
 import type { Db } from "./db.js";
 import { emitAutomationEvent, scheduleDrain, type Origin } from "./automation.js";
-import { generateUlid } from "@leaddesk/shared";
+import { enrollmentSummaryText, generateUlid } from "@leaddesk/shared";
 import { parseAndNormalizePhone } from "./phone.js";
 import { clockFor, followUpClock, followUpCondition, followUpCounts, parseFollowUpAt, parseFollowUpNote, parseFollowUpScope, decodeFollowUpCursor, encodeFollowUpCursor, type FollowUpClock, type FollowUpScope } from "./followUp.js";
 import { addLeadTags, canonicalSource, normalizeTags, removeLeadTags, setLeadTags, tagsFor } from "./leadSource.js";
@@ -65,6 +65,21 @@ export interface LeadCard {
     sequenceName: string;
     stepNumber: number | null;
     totalSteps: number;
+  } | null;
+  /**
+   * N18: the most recent sequence that ended (stopped / completed / cancelled), only when nothing
+   * is running, so a drip that stopped is visible with its reason instead of disappearing.
+   */
+  lastEnrollment: {
+    id: string;
+    sequenceId: string;
+    sequenceName: string;
+    status: string;
+    stopReason: string | null;
+    stoppedAt: string | null;
+    stepsSent: number;
+    totalSteps: number;
+    summary: string;
   } | null;
   nextMessage: {
     outboundId: string;
@@ -142,6 +157,40 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     });
   }
 
+  const lastEnrollments = new Map<string, NonNullable<LeadCard["lastEnrollment"]>>();
+  const endedLeadIds = idList.filter((id) => !enrollments.has(id));
+  const endedRows = await inChunks(endedLeadIds, (chunk, marks) =>
+    db
+      .prepare(`
+        SELECT e.id, e.lead_id, e.sequence_id, q.name AS sequence_name, e.status, e.stop_reason, e.stopped_at,
+          (SELECT COUNT(*) FROM sequence_step x WHERE x.sequence_id = e.sequence_id) AS total_steps,
+          (SELECT COUNT(*) FROM outbound_queue o WHERE o.enrollment_id = e.id AND o.status = 'sent') AS steps_sent
+        FROM sequence_enrollment e
+        JOIN sequence q ON q.id = e.sequence_id
+        WHERE e.status != 'active' AND e.lead_id IN (${marks})
+          AND e.id = (
+            SELECT e2.id FROM sequence_enrollment e2 WHERE e2.lead_id = e.lead_id
+            ORDER BY e2.started_at DESC, e2.id DESC LIMIT 1
+          )
+      `)
+      .all(...chunk)
+  );
+  for (const e of endedRows) {
+    const stepsSent = Number(e.steps_sent ?? 0);
+    const totalSteps = Number(e.total_steps ?? 0);
+    lastEnrollments.set(e.lead_id, {
+      id: e.id,
+      sequenceId: e.sequence_id,
+      sequenceName: e.sequence_name,
+      status: e.status,
+      stopReason: e.stop_reason ?? null,
+      stoppedAt: iso(e.stopped_at),
+      stepsSent,
+      totalSteps,
+      summary: enrollmentSummaryText({ status: e.status, stopReason: e.stop_reason ?? null, stepsSent, totalSteps }),
+    });
+  }
+
   const nextByLead = new Map<string, LeadCard["nextMessage"]>();
   const scheduledByLead = new Map<string, number>();
   const pending = (await inChunks(idList, (chunk, marks) =>
@@ -201,6 +250,7 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     lastInboundAt: iso(r.last_inbound_at),
     lastOutboundAt: iso(r.last_outbound_at),
     enrollment: enrollments.get(r.id) ?? null,
+    lastEnrollment: enrollments.has(r.id) ? null : lastEnrollments.get(r.id) ?? null,
     nextMessage: nextByLead.get(r.id) ?? null,
     pendingScheduled: scheduledByLead.get(r.id) ?? 0,
   }));
