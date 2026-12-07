@@ -7,6 +7,7 @@ import { parseFollowUpAt, parseFollowUpNote, parseFollowUpScope } from "../follo
 import { tagsFor } from "../leadSource.js";
 import { invalidTemplateToken } from "../template.js";
 import { mergeLeads } from "../merge.js";
+import { exportFileName, exportLeadsCsv } from "../leadExport.js";
 import { emitAutomationEvent, scheduleDrain, type Origin } from "../automation.js";
 
 function validatePlaceholder(body: string): void {
@@ -104,6 +105,24 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       limit: query["limit"] ? parseInt(query["limit"], 10) || undefined : undefined,
     });
     return reply.code(200).send(board);
+  });
+
+  // GET /leads/export?<board filters> — CSV of every lead matching the board's filters (not just
+  // the loaded cards). UTF-8 with BOM; import-compatible headers; dates in the desk timezone.
+  app.get("/leads/export", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const query = (request.query ?? {}) as Record<string, string | undefined>;
+    const out = await exportLeadsCsv(app.db, parseBoardFilter(query));
+    request.log.info({ rows: out.rows, truncated: out.truncated }, "leads exported");
+    return reply
+      .code(200)
+      .header("content-type", "text/csv; charset=utf-8")
+      .header("content-disposition", `attachment; filename="${exportFileName(Date.now(), out.timezone)}"`)
+      .header("cache-control", "no-store")
+      .header("x-leaddesk-export-rows", String(out.rows))
+      .header("x-leaddesk-export-without-phone", String(out.withoutPhone))
+      .header("x-leaddesk-export-truncated", out.truncated ? "true" : "false")
+      .send(out.csv);
   });
 
   // GET /leads/follow-ups?scope=due|overdue|today|upcoming|set&limit=&cursor=
