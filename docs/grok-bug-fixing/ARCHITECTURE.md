@@ -201,6 +201,13 @@ Full design and as-built notes: `AUTOMATION.md`.
 * Lead cards carry `lastEnrollment` (newest ended enrollment when none is active);
   `GET /enrollments` returns `stopReason` / `summary`. `startAtStep` re-enrolls at a later step.
 
+## E1 lead CSV export (done, 2026-12-07)
+
+* `src/leadExport.ts` + `GET /leads/export`: board filters (`filterConditions`) + `merged_into IS NULL`,
+  keyset pages of 1,000 on `(created_at, id)`, cap 50,000, import-compatible headers, desk-timezone
+  dates, BOM, formula guard. Web "Export CSV" on the Leads page.
+* **P3 must scope:** agents export only their leads (`leadScope`), or export becomes owner-only.
+
 ## Test plan
 
 | Layer | How |

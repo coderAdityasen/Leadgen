@@ -14,6 +14,44 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | F1 | Follow-up reminders: date + note per lead, today's call list, overdue count, board filter (2026-12-04 complaint) | ✅ |
 | N11–N15 | Live schema drift heal (Settings 500, STOP/inbound broken), editable in-use sequences, greeting/placeholder fixes, STOP ≠ reply | ✅ |
 | N16–N18 | Own message echo ≠ reply (drips stopped on Day 0), photos logged as base64, stopped sequences invisible; re-enroll at a later step | ✅ |
+| E1 | Lead CSV export: filtered list out of LeadDesk (2026-12-07 complaint) | ✅ |
+
+## 2026-12-07: lead CSV export (E1)
+
+Complaint (interior-design studio, Ahmedabad, ~10k leads): the owner could import 10,000 leads
+but could not get any of them out — no export anywhere (`routes/leads.ts`, `routes/bulk.ts` only
+read CSV; `backup.ts` is a server-side SQLite copy, not for the owner). He needed the 1,100
+"Quotation sent" leads from Meta ads for a telecaller agency and had to copy names off the board
+by hand; the board only loads 50 cards per stage, so even a screenshot was partial.
+
+**Fix – `GET /leads/export`** (new `src/leadExport.ts`, route in `routes/leads.ts`):
+* Same filters as the board / bulk "select all matching" (`parseBoardFilter` → `filterConditions`):
+  search, stage, source, campaign, tag, AI/auto/in-sequence/do-not-message, follow-up, archived.
+  Merged-away duplicates are never exported (even with `includeArchived`).
+* Columns: `name, phone, email, company, stage, source, campaign, tags, notes, follow_up_at,
+  follow_up_note, do_not_message, do_not_message_reason, sequence, last_inbound_at,
+  last_outbound_at, created_at, archived`. The first nine use the import header names, so the file
+  imports back into LeadDesk (tested round trip). Tags joined with "; ".
+* Dates as `YYYY-MM-DD HH:mm` in the desk timezone. UTF-8 with BOM so Excel shows Hindi names.
+* Placeholder names ("+91 98…", "WhatsApp contact (hidden number …)") are exported blank;
+  hidden-number contacts have an empty phone and are counted in `X-LeadDesk-Export-Without-Phone`.
+* CSV injection guard: a cell starting with `= + - @` / tab / CR gets a leading `'` (a customer-typed
+  name or note cannot run as a spreadsheet formula); plain phone numbers (`+9198…`) stay as is.
+* Read in keyset pages of 1,000 (no single huge query on Turso); cap 50,000 rows, newest first,
+  `X-LeadDesk-Export-Truncated: true` when capped. 10,000 leads: ~0.75 s, ~640 KB (in-memory SQLite).
+* Headers: `Content-Disposition: attachment; filename="leads-<desk date>.csv"`, `Cache-Control: no-store`,
+  `X-LeadDesk-Export-Rows`. Log line has only the row count.
+* Web (`src/leadExport.ts`, `LeadsView`): "Export CSV" button next to Import CSV; exports the current
+  search + filters (+ the open stage on the stage board); toast with the count, hidden-number note,
+  cap warning.
+
+Tests: `leadExport.test.ts` (quoting, formula guard, desk-time dates, filters, archived/merged,
+placeholder names, running sequence, 2,500 leads across pages, cap, import round trip, 401),
+`leadExportWeb.test.ts`.
+
+Known limits: owner login only until Phase 3 (no per-agent export permission yet); `do_not_message`
+is exported but not read back by import; Excel may show long phone numbers in scientific notation
+(the text in the file is correct; Google Sheets keeps it).
 
 ## 2026-12-06: live message-log fixes (N16–N18)
 
