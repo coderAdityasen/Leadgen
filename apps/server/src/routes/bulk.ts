@@ -10,6 +10,7 @@ import { requireOperatorSession } from "../auth.js";
 import type { Db } from "../db.js";
 import { cancelActiveEnrollment, idsMatching, parseBoardFilter, updateLead } from "../crm.js";
 import { enrollLeadInSequence } from "./sequences.js";
+import { restoreLead } from "../leadRestore.js";
 import { emitAutomationEvent, scheduleDrain } from "../automation.js";
 import { parseAndNormalizePhone } from "../phone.js";
 import { csvToImportRows, type ImportRow } from "../csv.js";
@@ -20,8 +21,8 @@ export const IMPORT_MAX_ROWS = 10_000;
 const CHUNK = 500;
 const LIST_LIMIT = 200; // detailed skipped/duplicate/invalid entries returned
 
-type BulkAction = "patch" | "archive" | "enroll" | "cancelSequence";
-const ACTIONS: BulkAction[] = ["patch", "archive", "enroll", "cancelSequence"];
+type BulkAction = "patch" | "archive" | "restore" | "enroll" | "cancelSequence";
+const ACTIONS: BulkAction[] = ["patch", "archive", "restore", "enroll", "cancelSequence"];
 
 const bad = (message: string, code = "validation") => ({ error: { code, message, details: {} } });
 
@@ -118,6 +119,11 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
           } else if (action === "archive") {
             if (await archiveLead(db, id, now)) changed++;
             else skip(id, "not_found_or_archived");
+          } else if (action === "restore") {
+            // R1: archived leads back on the board (use filter.includeArchived to select them).
+            const r = await restoreLead(db, id, now);
+            if (r === "restored") changed++;
+            else skip(id, r);
           } else if (action === "cancelSequence") {
             const r = await cancelActiveEnrollment(db, id);
             if (r.ok) changed++;
@@ -174,9 +180,11 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
     const stageIds = new Set(stages.map((s) => s.id));
 
     const invalid: { row: number; reason: string }[] = [];
-    const duplicates: { row: number; phone: string; existingLeadId: string | null }[] = [];
+    const duplicates: { row: number; phone: string; existingLeadId: string | null; archived?: boolean }[] = [];
     let invalidCount = 0;
     let duplicateCount = 0;
+    // R1: duplicates whose existing lead is archived (restore them instead of re-importing).
+    const archivedDuplicateIds = new Set<string>();
     const seen = new Map<string, number>();
     const toCreate: {
       row: number; e164: string; name: string | null; email: string | null; company: string | null; notes: string; stageId: string;
@@ -249,19 +257,21 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
     }
 
     // Existing leads with the same phone (checked in chunks).
-    const existing = new Map<string, string>();
+    const existing = new Map<string, { leadId: string; archived: boolean }>();
     for (let i = 0; i < toCreate.length; i += 400) {
       const chunk = toCreate.slice(i, i + 400).map((c) => c.e164);
       const hits = await db
-        .prepare(`SELECT e164, lead_id FROM phone_identity WHERE e164 IN (${chunk.map(() => "?").join(", ")})`)
-        .all(...chunk) as { e164: string; lead_id: string }[];
-      for (const h of hits) existing.set(h.e164, h.lead_id);
+        .prepare(`SELECT p.e164, p.lead_id, l.archived_at, l.merged_into FROM phone_identity p JOIN lead l ON l.id = p.lead_id
+                  WHERE p.e164 IN (${chunk.map(() => "?").join(", ")})`)
+        .all(...chunk) as { e164: string; lead_id: string; archived_at: number | null; merged_into: string | null }[];
+      for (const h of hits) existing.set(h.e164, { leadId: h.lead_id, archived: Boolean(h.archived_at) && !h.merged_into });
     }
     const fresh = toCreate.filter((c) => {
       const hit = existing.get(c.e164);
       if (!hit) return true;
       duplicateCount++;
-      if (duplicates.length < LIST_LIMIT) duplicates.push({ row: c.row, phone: c.e164, existingLeadId: hit });
+      if (hit.archived) archivedDuplicateIds.add(hit.leadId);
+      if (duplicates.length < LIST_LIMIT) duplicates.push({ row: c.row, phone: c.e164, existingLeadId: hit.leadId, archived: hit.archived });
       return false;
     });
 
@@ -305,6 +315,8 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       created: dryRun ? 0 : created,
       wouldCreate: fresh.length,
       duplicateCount,
+      archivedDuplicateCount: archivedDuplicateIds.size,
+      archivedDuplicateIds: [...archivedDuplicateIds].slice(0, BULK_MAX),
       invalidCount,
       duplicates,
       invalid,

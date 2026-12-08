@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api.js";
 import { errorText, type BoardStage } from "../crmBoard.js";
+import { archivedDuplicatesText, restoreBulkBody, restoredText } from "../leadRestore.js";
 
 /** Bulk CSV import (grok/bug-fixing Phase 2): preview with a dry run, then import. */
 interface ImportResult {
@@ -9,6 +10,8 @@ interface ImportResult {
   created: number;
   wouldCreate: number;
   duplicateCount: number;
+  archivedDuplicateCount?: number;
+  archivedDuplicateIds?: string[];
   invalidCount: number;
   duplicates: { row: number; phone: string; existingLeadId: string | null }[];
   invalid: { row: number; reason: string }[];
@@ -35,6 +38,7 @@ export function ImportLeadsModal({
   const [preview, setPreview] = useState<ImportResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [restoreMsg, setRestoreMsg] = useState<string | null>(null);
   // Automation rules: imported (often old) leads skip "new lead" rules unless this is ticked.
   const [newLeadRules, setNewLeadRules] = useState<string[]>([]);
   const [runNewLeadRules, setRunNewLeadRules] = useState(false);
@@ -53,6 +57,22 @@ export function ImportLeadsModal({
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, []);
+
+  const restoreArchived = async () => {
+    const ids = preview?.archivedDuplicateIds ?? [];
+    if (ids.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await apiRequest<{ changed: number }>("/api/v1/leads/bulk", { method: "POST", body: JSON.stringify(restoreBulkBody(ids)) });
+      setRestoreMsg(restoredText(r.changed));
+      setPreview((p) => (p ? { ...p, archivedDuplicateCount: 0, archivedDuplicateIds: [] } : p));
+    } catch (err: unknown) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const run = async (dryRun: boolean) => {
     if (!csv) return;
@@ -130,6 +150,20 @@ export function ImportLeadsModal({
               <ul className="my-2 pl-5">
                 <li>{preview.wouldCreate} new leads will be created</li>
                 <li>{preview.duplicateCount} duplicates skipped (same phone)</li>
+                {archivedDuplicatesText(preview.archivedDuplicateCount) && (
+                  <li>
+                    {archivedDuplicatesText(preview.archivedDuplicateCount)}{" "}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busy || (preview.archivedDuplicateIds ?? []).length === 0}
+                      onClick={() => void restoreArchived()}
+                    >
+                      Restore {preview.archivedDuplicateCount}
+                    </button>
+                  </li>
+                )}
+                {restoreMsg && <li>{restoreMsg}</li>}
                 <li>{preview.invalidCount} rows with problems skipped</li>
                 {(preview.newSources ?? []).length > 0 && <li>New sources will be added: {preview.newSources!.join(", ")}</li>}
                 {preview.unknownColumns.length > 0 && <li>Ignored columns: {preview.unknownColumns.join(", ")}</li>}

@@ -476,6 +476,15 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
     }
   };
 
+  const handleRestore = async () => {
+    try {
+      await apiRequest(`/api/v1/leads/${leadId}/restore`, { method: "POST" });
+      await loadLead();
+    } catch (err: unknown) {
+      alert((err as { message?: string }).message || "Failed to restore lead");
+    }
+  };
+
   const handleEnroll = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSeqId) return;
@@ -577,6 +586,15 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
             onClick={handleArchive}
           >
             Archive Lead
+          </button>
+        )}
+        {lead.archivedAt && !lead.mergedInto && (
+          <button
+            className="btn btn-primary text-sm px-4 py-2 rounded-lg"
+            onClick={handleRestore}
+            title="Put this lead back on the board in its stage. Stopped sequences are not restarted."
+          >
+            Restore Lead
           </button>
         )}
       </div>

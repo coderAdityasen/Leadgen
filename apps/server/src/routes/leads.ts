@@ -1,5 +1,6 @@
 import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
+import { restoreLead } from "../leadRestore.js";
 import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
 import { checkContactFields, checkSourceFields, getBoard, listFollowUps, parseBoardFilter, updateLead } from "../crm.js";
@@ -272,10 +273,21 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       }
 
       // Phone uniqueness check across leads
-      const existingPhone = await db.prepare("SELECT id FROM phone_identity WHERE e164 = ?").get(normalizedPhone);
+      const existingPhone = await db.prepare(`
+        SELECT p.lead_id, l.display_name, l.archived_at, l.merged_into
+        FROM phone_identity p JOIN lead l ON l.id = p.lead_id WHERE p.e164 = ?
+      `).get(normalizedPhone) as { lead_id: string; display_name: string; archived_at: number | null; merged_into: string | null } | undefined;
       if (existingPhone) {
+        // R1: say which lead has the number, and whether it is archived (restore it instead).
+        const archived = Boolean(existingPhone.archived_at) && !existingPhone.merged_into;
         return reply.code(409).send({
-          error: { code: "conflict", message: "A lead with this phone number already exists.", details: {} },
+          error: {
+            code: "conflict",
+            message: archived
+              ? `This number belongs to an archived lead ("${existingPhone.display_name}"). Restore that lead instead of adding it again.`
+              : "A lead with this phone number already exists.",
+            details: { leadId: existingPhone.lead_id, archived },
+          },
         });
       }
     }
@@ -434,6 +446,31 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     return reply.code(200).send(formatLeadDetail(updated, phones, stage?.name, (await tagsFor(db, [updated.id])).get(updated.id) ?? []));
   });
 
+  // POST /leads/:leadId/restore (R1): put an archived lead back on the board, same stage.
+  // Stopped sequences are not restarted. A merged-away duplicate cannot be restored (409).
+  app.post("/leads/:leadId/restore", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const db = app.db;
+    const { leadId } = request.params as { leadId: string };
+    const result = await restoreLead(db, leadId, Date.now());
+    if (result === "not_found") {
+      return reply.code(404).send({ error: { code: "not_found", message: "Lead not found.", details: {} } });
+    }
+    if (result === "merged") {
+      const row = await db.prepare("SELECT merged_into FROM lead WHERE id = ?").get(leadId) as { merged_into: string };
+      return reply.code(409).send({
+        error: { code: "merged", message: "This lead was merged into another lead; open that one instead.", details: { mergedInto: row.merged_into } },
+      });
+    }
+    const updated = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as LeadRow;
+    const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ? ORDER BY is_primary DESC, id ASC").all(leadId) as PhoneRow[];
+    const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(updated.stage_id) as { name: string } | undefined;
+    return reply.code(200).send({
+      restored: result === "restored",
+      lead: formatLeadDetail(updated, phones, stage?.name, (await tagsFor(db, [updated.id])).get(updated.id) ?? []),
+    });
+  });
+
   // POST /leads/:leadId/archive
   app.post("/leads/:leadId/archive", async (request, reply) => {
     await requireOperatorSession(request, reply);
@@ -449,7 +486,8 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
 
     const now = Date.now();
     await db.transaction(async () => {
-      await db.prepare("UPDATE lead SET archived_at = ?, updated_at = ? WHERE id = ?").run(now, now, leadId);
+      // Archiving twice keeps the first date (it decides which later messages reopen the lead).
+      await db.prepare("UPDATE lead SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL").run(now, now, leadId);
       await db.prepare(`
         UPDATE outbound_queue
         SET status = 'cancelled', last_error = 'archived'
