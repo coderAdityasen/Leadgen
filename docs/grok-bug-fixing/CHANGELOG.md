@@ -15,6 +15,51 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | N11–N15 | Live schema drift heal (Settings 500, STOP/inbound broken), editable in-use sequences, greeting/placeholder fixes, STOP ≠ reply | ✅ |
 | N16–N18 | Own message echo ≠ reply (drips stopped on Day 0), photos logged as base64, stopped sequences invisible; re-enroll at a later step | ✅ |
 | E1 | Lead CSV export: filtered list out of LeadDesk (2026-12-07 complaint) | ✅ |
+| R1 | Archived lead comes back: a new message reopens it, Restore button / route / bulk, duplicate add/import says "archived" (2026-12-08 complaint) | ✅ |
+
+## 2026-12-08: archived lead comes back (R1)
+
+Complaint (fitness studio, Bhopal, ~6,500 leads): ~900 old "Lost" enquiries were archived in
+September. Today one of them wrote "Diwali offer chal raha hai? 3 month ka plan chahiye" — nobody
+saw it and she joined another gym.
+
+**Bugs found**
+* **R1a. A message from an archived lead was hidden.** `routes/inbound.ts` matched the number to the
+  archived lead and stored the message there; the board filters `archived_at IS NULL`
+  (`crm.ts` `filterConditions`) and the AI skipped it (`skipReason = "archived"`). No alert anywhere.
+* **R1b. Archive was one-way.** No route, bulk action or button to un-archive (the lead page just
+  hides the Archive button).
+* **R1c. Re-adding the person was refused without saying why.** `POST /leads` answered 409 "already
+  exists" (no lead id, no hint it was archived); CSV import counted it as a plain duplicate.
+* **R1d. Archiving an archived lead again overwrote its archive date** (single-lead route).
+
+**Fix**
+* New `src/leadRestore.ts`:
+  * `reopenArchivedOnMessage` — runs inside the inbound transaction, after the STOP / opt-in rules.
+    A customer message newer than the archive puts the lead back on the board (same lead, history
+    kept, old stage kept) and into today's call list: follow-up due now, note
+    `Came back after being archived: "<first 120 chars>"` (an earlier follow-up already set is
+    kept). Stays archived: STOP messages, do-not-message leads (opted out / blocked; an opt-in
+    keyword that clears the opt-out does reopen), merged-away duplicates, backfilled messages
+    written before the archive. `leadRow` is re-read so the AI decision no longer says "archived".
+  * `restoreLead` — `POST /leads/:id/restore` (`{ restored, lead }`; 409 `merged` with `mergedInto`
+    for merged duplicates; 404) and bulk action `restore` on `POST /leads/bulk` (with a filter, set
+    `includeArchived: true`).
+* `POST /leads` 409 now returns `details: { leadId, archived }` and, for an archived owner,
+  "This number belongs to an archived lead ("Name"). Restore that lead instead…".
+* `POST /leads/import` preview/result: duplicates carry `archived`, plus `archivedDuplicateCount`
+  and `archivedDuplicateIds`.
+* Single-lead archive only sets `archived_at` when not already archived (R1d).
+* Web: "Restore Lead" button on an archived lead's page; the import preview shows "N of these
+  numbers belong to archived leads" with a **Restore N** button (`src/leadRestore.ts` helpers).
+* Stopped sequences are not restarted by a restore (re-enroll by hand, `startAtStep` exists).
+
+**Tests:** `tests/archivedComeback.test.ts` (9): message reopens + call list + board + no duplicate
+lead; STOP / do-not-message / backfilled keep it archived; follow-up kept vs pulled forward; restore
+route (merged 409, 404, idempotent); 409 details on add; import archived duplicates + bulk restore
+(ids and filter); helper/note text; re-archive keeps the date; web helpers.
+
+**P3 must scope:** restore and the 409 `leadId` must respect the agent's lead scope.
 
 ## 2026-12-07: lead CSV export (E1)
 

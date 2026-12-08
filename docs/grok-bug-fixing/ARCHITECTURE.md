@@ -208,6 +208,14 @@ Full design and as-built notes: `AUTOMATION.md`.
   dates, BOM, formula guard. Web "Export CSV" on the Leads page.
 * **P3 must scope:** agents export only their leads (`leadScope`), or export becomes owner-only.
 
+## R1 archived lead comes back (done, 2026-12-08)
+
+* `src/leadRestore.ts`: `reopenArchivedOnMessage` (inbound transaction, after opt-out/opt-in rules;
+  not for STOP, do-not-message, merged, or messages older than `archived_at`; follow-up due now
+  with a "Came back" note) and `restoreLead` (`POST /leads/:id/restore`, bulk `restore`).
+* `POST /leads` 409 and import duplicates say when the existing lead is archived.
+* **P3 must scope:** restore / 409 `leadId` respect `leadScope`.
+
 ## Test plan
 
 | Layer | How |
