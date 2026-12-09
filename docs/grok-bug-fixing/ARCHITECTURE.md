@@ -216,6 +216,14 @@ Full design and as-built notes: `AUTOMATION.md`.
 * `POST /leads` 409 and import duplicates say when the existing lead is archived.
 * **P3 must scope:** restore / 409 `leadId` respect `leadScope`.
 
+## S1 phone search (done, 2026-12-09)
+
+* `crm.ts` `phoneSearchDigits` / `phoneSearchCondition`: typed digits minus leading zeros
+  ("098290 12345", "0091 …"), matched with `EXISTS` over all of the lead's `phone_identity` rows
+  (second numbers, merged numbers). Shared by `filterConditions` and `GET /leads`.
+* Duplicate-number 409s (`POST /leads`, `POST /leads/:id/phones`) name the lead and return `leadId`.
+* **P3 must scope:** search and 409 details respect `leadScope`.
+
 ## Test plan
 
 | Layer | How |

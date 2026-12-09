@@ -16,6 +16,35 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | N16–N18 | Own message echo ≠ reply (drips stopped on Day 0), photos logged as base64, stopped sequences invisible; re-enroll at a later step | ✅ |
 | E1 | Lead CSV export: filtered list out of LeadDesk (2026-12-07 complaint) | ✅ |
 | R1 | Archived lead comes back: a new message reopens it, Restore button / route / bulk, duplicate add/import says "archived" (2026-12-08 complaint) | ✅ |
+| S1 | Phone search: "098290 12345" / "0091…" found, second numbers on a lead searchable, duplicate-number errors name the lead (2026-12-09 complaint) | ✅ |
+
+## 2026-12-09: phone search misses "0"-prefixed and second numbers (S1)
+
+Complaint (tour & travel agency, Udaipur, ~10,000 leads): a Char Dham package customer called back
+from "098290 12345"; his office number was saved on his lead as a second number. The telecaller
+searched both, got "no leads", and "Add lead" answered only "already exists". Customer booked elsewhere.
+
+**Bugs found**
+* **S1a. Leading 0 / 00 broke phone search.** `crm.ts` `filterConditions` searched the typed digits
+  as-is: "09829012345" is not inside the stored "+919829012345" (same for "0091 …").
+* **S1b. Only the primary number was searched.** The board, bulk "select all matching", export
+  and the extension board joined `phone_identity p … AND p.is_primary = 1`; numbers added with
+  `POST /leads/:id/phones` or kept by a merge (N3) could never be found.
+* **S1c. `GET /leads` (paged list) searched the raw text** against `e164` — "98290 12345" with a space
+  found nothing.
+* **S1d. Duplicate-number errors did not say where the number is.** `POST /leads` 409 had no name;
+  `POST /leads/:id/phones` 409 said "already exists" even when the number belonged to another lead
+  (and read a `display_name` column it never selected).
+
+**Fix**
+* `crm.ts`: `phoneSearchDigits` (digits, leading zeros dropped; bare "0"/"00" kept) and
+  `phoneSearchCondition` (`EXISTS` over every `phone_identity` of the lead, indexed by `lead_id`).
+  Used by `filterConditions` (board, counts, bulk, export, extension) and `GET /leads`.
+* `POST /leads` 409 names the lead; `POST /leads/:id/phones` 409 says "This lead already has that
+  number" or names the other lead (merge instead), with `details.leadId`.
+* Tests: `tests/phoneSearch.test.ts` (7). Full suite 300 passed / 1 skipped; libsql 299 / 2 skipped.
+* **P3 must scope:** phone search stays inside `leadScope` (agents must not find others' leads by
+  number); the 409 `leadId` / name should not leak a lead an agent cannot open.
 
 ## 2026-12-08: archived lead comes back (R1)
 

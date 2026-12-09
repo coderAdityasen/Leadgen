@@ -324,6 +324,32 @@ export function parseBoardFilter(raw: Record<string, unknown> | null | undefined
   };
 }
 
+/**
+ * Digits to look for in stored E.164 numbers when someone searches a phone number (S1).
+ * People type numbers the way they see them: "098290 12345" (Indian trunk 0), "0091 98290 12345"
+ * (international 00), "+91-98290-12345". Stored numbers are "+919829012345", so leading zeros
+ * are dropped (a bare "0" or "00" keeps its digits). Returns null when the search has no digits.
+ */
+export function phoneSearchDigits(q: string): string | null {
+  const digits = q.replace(/\D/g, "");
+  if (!digits) return null;
+  const stripped = digits.replace(/^0+/, "");
+  return stripped || digits;
+}
+
+/**
+ * Phone part of a search: matches any number on the lead, not just the primary one, so a
+ * customer's second WhatsApp number kept by a merge (N3) or added later is findable too.
+ */
+export function phoneSearchCondition(q: string): { sql: string; params: string[] } | null {
+  const digits = phoneSearchDigits(q);
+  if (!digits) return null;
+  return {
+    sql: "EXISTS (SELECT 1 FROM phone_identity px WHERE px.lead_id = l.id AND px.e164 LIKE ?)",
+    params: [`%${digits}%`],
+  };
+}
+
 /** WHERE parts for a filter (expects `lead l` joined with primary phone `p`). */
 export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = { withStage: true }) {
   const where: string[] = [];
@@ -336,12 +362,10 @@ export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = 
   const q = f.q?.trim();
   if (q) {
     const term = `%${q}%`;
-    const digits = q.replace(/\D/g, "");
-    where.push(
-      `(l.display_name LIKE ? OR l.email LIKE ? OR l.company LIKE ? OR l.notes LIKE ?${digits ? " OR p.e164 LIKE ?" : ""})`
-    );
+    const phone = phoneSearchCondition(q);
+    where.push(`(l.display_name LIKE ? OR l.email LIKE ? OR l.company LIKE ? OR l.notes LIKE ?${phone ? ` OR ${phone.sql}` : ""})`);
     params.push(term, term, term, term);
-    if (digits) params.push(`%${digits}%`);
+    if (phone) params.push(...phone.params);
   }
   if (f.ai) where.push(`l.ai_enabled = ${f.ai === "yes" ? 1 : 0}`);
   if (f.auto) where.push(`l.automation_paused = ${f.auto === "yes" ? 0 : 1}`);

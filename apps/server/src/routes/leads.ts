@@ -3,7 +3,7 @@ import { generateUlid } from "@leaddesk/shared";
 import { restoreLead } from "../leadRestore.js";
 import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
-import { checkContactFields, checkSourceFields, getBoard, listFollowUps, parseBoardFilter, updateLead } from "../crm.js";
+import { checkContactFields, checkSourceFields, getBoard, listFollowUps, parseBoardFilter, phoneSearchCondition, updateLead } from "../crm.js";
 import { parseFollowUpAt, parseFollowUpNote, parseFollowUpScope } from "../followUp.js";
 import { tagsFor } from "../leadSource.js";
 import { invalidTemplateToken } from "../template.js";
@@ -170,10 +170,13 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       params.push(query.stageId);
     }
 
-    if (query.q) {
-      conditions.push("(l.display_name LIKE ? OR p.e164 LIKE ?)");
-      const term = `%${query.q}%`;
-      params.push(term, term);
+    const q = typeof query.q === "string" ? query.q.trim() : "";
+    if (q) {
+      // Same phone matching as the board (S1): "098290 12345" and second numbers are found.
+      const phone = phoneSearchCondition(q);
+      conditions.push(`(l.display_name LIKE ?${phone ? ` OR ${phone.sql}` : ""})`);
+      params.push(`%${q}%`);
+      if (phone) params.push(...phone.params);
     }
 
     if (query.cursor) {
@@ -285,7 +288,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
             code: "conflict",
             message: archived
               ? `This number belongs to an archived lead ("${existingPhone.display_name}"). Restore that lead instead of adding it again.`
-              : "A lead with this phone number already exists.",
+              : `A lead with this phone number already exists ("${existingPhone.display_name}"). Search the number to open it.`,
             details: { leadId: existingPhone.lead_id, archived },
           },
         });
@@ -542,10 +545,15 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     }
 
     // Phone uniqueness check across leads
-    const existingPhone = await db.prepare("SELECT id FROM phone_identity WHERE e164 = ?").get(normalizedPhone);
+    const existingPhone = (await db
+      .prepare("SELECT p.lead_id, l.display_name FROM phone_identity p JOIN lead l ON l.id = p.lead_id WHERE p.e164 = ?")
+      .get(normalizedPhone)) as { lead_id: string; display_name: string } | undefined;
     if (existingPhone) {
+      const message = existingPhone.lead_id === leadId
+        ? "This lead already has that number."
+        : `This number already belongs to another lead ("${existingPhone.display_name}"). Merge the two leads instead.`;
       return reply.code(409).send({
-        error: { code: "conflict", message: "A lead with this phone number already exists.", details: {} },
+        error: { code: "conflict", message, details: { leadId: existingPhone.lead_id } },
       });
     }
 
