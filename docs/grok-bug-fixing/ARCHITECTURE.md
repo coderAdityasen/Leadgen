@@ -224,6 +224,15 @@ Full design and as-built notes: `AUTOMATION.md`.
 * Duplicate-number 409s (`POST /leads`, `POST /leads/:id/phones`) name the lead and return `leadId`.
 * **P3 must scope:** search and 409 details respect `leadScope`.
 
+## K1 stage delete (done, 2026-12-10)
+
+* `src/stageDelete.ts`: `stageUsage` + `deleteStage` (`GET /stages/:id/usage`, `DELETE /stages/:id`).
+  Leads (incl. archived) move to the chosen stage in one transaction without `stage_entered`
+  events; rules using the stage are disabled (`stage_deleted`); positions compacted; last stage kept.
+* Stage names are unique per account (case / spaces ignored), checked in the routes (no DB constraint,
+  so live accounts with old duplicates still open).
+* **P3:** stage delete / rename stays owner-only when agents arrive.
+
 ## Test plan
 
 | Layer | How |

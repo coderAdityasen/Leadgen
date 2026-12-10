@@ -17,6 +17,42 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | E1 | Lead CSV export: filtered list out of LeadDesk (2026-12-07 complaint) | ✅ |
 | R1 | Archived lead comes back: a new message reopens it, Restore button / route / bulk, duplicate add/import says "archived" (2026-12-08 complaint) | ✅ |
 | S1 | Phone search: "098290 12345" / "0091…" found, second numbers on a lead searchable, duplicate-number errors name the lead (2026-12-09 complaint) | ✅ |
+| K1 | Delete a pipeline stage (leads move to a chosen stage, rules using it turned off); duplicate stage names refused (2026-12-10 complaint) | ✅ |
+
+## 2026-12-10: no way to delete a pipeline stage (K1)
+
+Complaint (packers & movers, Gurugram, ~10,000 leads): the sales team had made "Survey Done" twice and
+an old "Waiting" column held ~1,300 stale enquiries. The owner wanted to fold "Waiting" into
+"Quote Sent" and remove the duplicate before the Jan shifting season; there was no Delete anywhere.
+
+**Bugs found**
+* **K1a. Stages could never be deleted.** `routes/leads.ts` had GET/POST/PATCH `/stages` and
+  `PUT /stages/order` only; `StagesView.tsx` had Rename / ↑ / ↓. `lead.stage_id` references
+  `stage(id)`, so even a raw delete would fail while any lead (also archived) was in it.
+* **K1b. Duplicate stage names were accepted.** `POST /stages` / `PATCH /stages/:id` never checked
+  names. Import maps stage *names* to ids (`routes/bulk.ts` `stageByName`: the later stage silently
+  wins) and rule / move pickers show two identical entries.
+
+**Solution (`30156f7`)**
+* `src/stageDelete.ts`: `stageUsage` (active leads, archived leads, rules using the stage as
+  trigger / move-to / "Only if") and `deleteStage` (one transaction): leads move to
+  `moveToStageId` (required when any lead is in it, 409 `stage_has_leads` otherwise), active
+  leads get `stage_changed_at = now`, no `stage_entered` automation events (cleanup, not a sales
+  step: no drip blast), enabled rules using the stage are turned off with
+  `disabled_reason = 'stage_deleted'`, positions compacted to 0..n-1. The last stage is never
+  deleted (409 `last_stage`) so inbound / import keep a first stage.
+* Routes: `GET /stages/:id/usage`, `DELETE /stages/:id` (body `{ moveToStageId }` or `?moveTo=`).
+* `POST/PATCH /stages` return 409 `stage_name_taken` for a name already used (case / spaces ignored).
+* Web: Delete button on Pipeline Stages with a confirm box (lead + archived counts, rules that will
+  be turned off, "Move its leads to" picker), success toast; Automations shows "A stage it uses was
+  deleted" under "Needs attention". Rule validation already refuses re-enabling with a missing stage.
+
+**Not changed:** existing duplicate names in live accounts are left as they are (rename or delete one).
+
+**Tests:** `tests/stageDelete.test.ts` (7: empty delete + compaction, 409 then move of active +
+archived leads, no automation events, rules turned off and refused re-enable, last stage, 404,
+duplicate names, web helpers). Full suite 307 passed + 1 skipped (308); libSQL 306 + 2 skipped;
+typecheck and build pass. No messaging change, so no fake-WhatsApp run.
 
 ## 2026-12-09: phone search misses "0"-prefixed and second numbers (S1)
 
