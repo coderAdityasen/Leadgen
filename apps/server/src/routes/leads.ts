@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
 import { restoreLead } from "../leadRestore.js";
+import { deleteStage, stageNameTaken, stageUsage } from "../stageDelete.js";
 import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
 import { checkContactFields, checkSourceFields, getBoard, listFollowUps, parseBoardFilter, phoneSearchCondition, updateLead } from "../crm.js";
@@ -668,6 +669,12 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const db = app.db;
+    const clash = await stageNameTaken(db, body.name);
+    if (clash) {
+      return reply.code(409).send({
+        error: { code: "stage_name_taken", message: `A stage called “${clash.name}” already exists.`, details: { stageId: clash.id } },
+      });
+    }
     const maxPos = await db.prepare("SELECT MAX(position) as maxPos FROM stage").get() as { maxPos: number | null };
     const nextPos = (maxPos?.maxPos ?? -1) + 1;
     const stageId = generateUlid("stg");
@@ -705,12 +712,48 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    const clash = await stageNameTaken(db, body.name, stageId);
+    if (clash) {
+      return reply.code(409).send({
+        error: { code: "stage_name_taken", message: `A stage called “${clash.name}” already exists.`, details: { stageId: clash.id } },
+      });
+    }
+
     await db.prepare("UPDATE stage SET name = ? WHERE id = ?").run(body.name.trim(), stageId);
     return reply.code(200).send({
       id: stageId,
       name: body.name.trim(),
       position: stage.position,
     });
+  });
+
+  // GET /stages/:stageId/usage: what deleting this stage would touch (leads, archived leads, rules).
+  app.get("/stages/:stageId/usage", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const { stageId } = request.params as { stageId: string };
+    const usage = await stageUsage(app.db, stageId);
+    if (!usage) {
+      return reply.code(404).send({ error: { code: "not_found", message: "Stage not found.", details: {} } });
+    }
+    return reply.code(200).send(usage);
+  });
+
+  // DELETE /stages/:stageId  (body { moveToStageId } or ?moveTo=): leads in it move there first.
+  app.delete("/stages/:stageId", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const { stageId } = request.params as { stageId: string };
+    const body = (request.body ?? {}) as { moveToStageId?: unknown };
+    const query = (request.query ?? {}) as { moveTo?: unknown };
+    const raw = body.moveToStageId !== undefined ? body.moveToStageId : query.moveTo;
+    if (raw !== undefined && raw !== null && typeof raw !== "string") {
+      return reply.code(400).send({ error: { code: "validation", message: "moveToStageId must be a stage id.", details: {} } });
+    }
+    const r = await deleteStage(app.db, stageId, raw as string | null | undefined);
+    if (!r.ok) {
+      return reply.code(r.code).send({ error: { code: r.error, message: r.message, details: r.details ?? {} } });
+    }
+    request.log.info({ stageId, movedLeads: r.movedLeads, rulesDisabled: r.rulesDisabled.length }, "stage deleted");
+    return reply.code(200).send(r);
   });
 
   // PUT /stages/order

@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api.js";
+import { deleteDoneText, deletePlan, deleteUrl, type DeleteStageResult, type StageUsage } from "../stageDelete.js";
 
 interface Stage {
   id: string;
@@ -14,6 +15,10 @@ export function StagesView() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState<StageUsage | null>(null);
+  const [moveTo, setMoveTo] = useState("");
+  const [busy, setBusy] = useState(false);
 
   const loadStages = async () => {
     setLoading(true);
@@ -63,6 +68,38 @@ export function StagesView() {
     }
   };
 
+  const openDelete = async (stage: Stage) => {
+    setError(null);
+    setNotice(null);
+    try {
+      const usage = await apiRequest<StageUsage>(`/api/v1/stages/${encodeURIComponent(stage.id)}/usage`);
+      setDeleting(usage);
+      setMoveTo("");
+    } catch (err: unknown) {
+      setError((err as { message?: string }).message || "Failed to check the stage");
+    }
+  };
+
+  const confirmDelete = async () => {
+    if (!deleting) return;
+    const plan = deletePlan(deleting, stages);
+    if (plan.blocked || (plan.needsTarget && !moveTo)) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await apiRequest<DeleteStageResult>(deleteUrl(deleting.id, plan.needsTarget ? moveTo : null), { method: "DELETE" });
+      setNotice(deleteDoneText(res));
+      setDeleting(null);
+      loadStages();
+    } catch (err: unknown) {
+      setError((err as { message?: string }).message || "Failed to delete stage");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const deletingPlan = deleting ? deletePlan(deleting, stages) : null;
+
   const handleMove = async (index: number, direction: "up" | "down") => {
     const targetIndex = direction === "up" ? index - 1 : index + 1;
     if (targetIndex < 0 || targetIndex >= stages.length) return;
@@ -97,6 +134,12 @@ export function StagesView() {
           </p>
         </div>
       </div>
+
+      {notice && (
+        <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-300 text-sm">
+          {notice}
+        </div>
+      )}
 
       {error && (
         <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-sm">
@@ -192,11 +235,62 @@ export function StagesView() {
                       >
                         ↓
                       </button>
+                      <button
+                        className="btn btn-secondary text-xs px-3 py-1.5 rounded-lg text-rose-600 dark:text-rose-400 disabled:opacity-30 disabled:cursor-not-allowed"
+                        disabled={stages.length <= 1}
+                        onClick={() => void openDelete(stage)}
+                      >
+                        Delete
+                      </button>
                     </>
                   )}
                 </div>
               </div>
             ))}
+          </div>
+        )}
+
+        {deleting && deletingPlan && (
+          <div className="p-4 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50/60 dark:bg-rose-950/30 space-y-3" role="dialog" aria-label="Delete stage">
+            <p className="m-0 font-semibold text-sm text-slate-900 dark:text-white">Delete stage “{deleting.name}”?</p>
+            {deletingPlan.blocked ? (
+              <p className="m-0 text-sm text-rose-700 dark:text-rose-300">{deletingPlan.blocked}</p>
+            ) : (
+              <>
+                {deletingPlan.lines.map((l) => (
+                  <p key={l} className="m-0 text-sm text-slate-700 dark:text-slate-300">{l}</p>
+                ))}
+                {deletingPlan.needsTarget && (
+                  <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300">
+                    Move its leads to
+                    <select
+                      value={moveTo}
+                      onChange={(e) => setMoveTo(e.target.value)}
+                      className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm"
+                    >
+                      <option value="">Choose a stage…</option>
+                      {deletingPlan.targets.map((t) => (
+                        <option key={t.id} value={t.id}>{t.name}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+              </>
+            )}
+            <div className="flex gap-2">
+              {!deletingPlan.blocked && (
+                <button
+                  className="btn btn-primary text-xs px-3 py-1.5 rounded-lg bg-rose-600 disabled:opacity-40"
+                  disabled={busy || (deletingPlan.needsTarget && !moveTo)}
+                  onClick={() => void confirmDelete()}
+                >
+                  {busy ? "Deleting…" : "Delete stage"}
+                </button>
+              )}
+              <button className="btn btn-secondary text-xs px-3 py-1.5 rounded-lg" onClick={() => setDeleting(null)}>
+                Cancel
+              </button>
+            </div>
           </div>
         )}
 
