@@ -233,6 +233,12 @@ Full design and as-built notes: `AUTOMATION.md`.
   so live accounts with old duplicates still open).
 * **P3:** stage delete / rename stays owner-only when agents arrive.
 
+## PD1 phone delete (done, 2026-12-11)
+
+* `DELETE /phones/:phoneId`: refuse the lead's last number (409 `last_phone`); if the primary is
+  deleted and another number remains, promote the oldest remaining E.164 (else the oldest remaining).
+* **P3 must scope:** phone delete respects `leadScope`.
+
 ## Test plan
 
 | Layer | How |

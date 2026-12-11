@@ -18,6 +18,31 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | R1 | Archived lead comes back: a new message reopens it, Restore button / route / bulk, duplicate add/import says "archived" (2026-12-08 complaint) | ✅ |
 | S1 | Phone search: "098290 12345" / "0091…" found, second numbers on a lead searchable, duplicate-number errors name the lead (2026-12-09 complaint) | ✅ |
 | K1 | Delete a pipeline stage (leads move to a chosen stage, rules using it turned off); duplicate stage names refused (2026-12-10 complaint) | ✅ |
+| PD1 | Deleting a primary number left the lead with no primary; deleting the only number made the next message a new lead (2026-12-11 complaint) | ✅ |
+
+## 2026-12-11: deleting a phone number broke the lead (PD1)
+
+Complaint (wedding planner, Chandigarh): a client had changed her WhatsApp number. The coordinator
+added the new number, then deleted the old primary from the lead page. The new number stayed on the
+lead but was not primary, so the reminder could not be sent ("Lead has no primary phone"). On another
+lead, deleting the only number meant the client's next message opened a fresh lead.
+
+**Bugs found**
+* **PD1a. Deleting the primary number did not promote another.** `DELETE /phones/:phoneId`
+  (`routes/leads.ts`) removed the row even when `is_primary = 1`. Other numbers stayed
+  `is_primary = 0`, and send, schedule and enroll look up `is_primary = 1`.
+* **PD1b. The lead's only number could be deleted.** The next inbound from that WhatsApp number
+  no longer matched (`findLeadIdByContact`) and created a new lead, splitting the history.
+
+**Solution**
+* If the deleted number was primary and others remain, the oldest remaining number that has an
+  E.164 (else the oldest remaining) is made primary, in the same transaction.
+* The last number on a lead is refused with 409 `last_phone`. Add the replacement first, then delete.
+* Still refused when a queued or claimed message points at the number.
+* Success now returns 200 `{ deleted, leadId, promotedPhoneId }` instead of 204.
+* Lead page confirm text explains the promotion and the last-number rule.
+
+**Tests:** `tests/phoneDelete.test.ts` (5). Full suite 312 passed + 1 skipped (313); libSQL 311 + 2 skipped; typecheck and build pass. No send-path change, so no fake-WhatsApp run.
 
 ## 2026-12-10: no way to delete a pipeline stage (K1)
 
