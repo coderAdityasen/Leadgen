@@ -457,7 +457,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   };
 
   const handleDeletePhone = async (phoneId: string) => {
-    if (!confirm("Are you sure you want to delete this phone number?")) return;
+    if (!confirm("Delete this phone number? If it is the primary and the lead has another number, that number becomes primary. The lead's only number cannot be deleted.")) return;
     try {
       await apiRequest(`/api/v1/phones/${phoneId}`, { method: "DELETE" });
       loadLead();

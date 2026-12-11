@@ -643,8 +643,41 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    await db.prepare("DELETE FROM phone_identity WHERE id = ?").run(phoneId);
-    return reply.code(204).send();
+    // Phone delete (2026-12-11): a lead must keep at least one number, otherwise the next
+    // WhatsApp message from that person cannot match and becomes a new lead. Deleting the
+    // primary while other numbers remain promotes one of them, so sends still have a primary.
+    const siblings = await db
+      .prepare("SELECT id, e164, is_primary, created_at FROM phone_identity WHERE lead_id = ? ORDER BY created_at ASC, id ASC")
+      .all(phone.lead_id) as { id: string; e164: string | null; is_primary: number; created_at: number }[];
+
+    if (siblings.length <= 1) {
+      return reply.code(409).send({
+        error: {
+          code: "last_phone",
+          message: "This is the lead's only number. Add the new number first, then delete this one. Deleting the only number would make the customer's next message a new lead.",
+          details: { leadId: phone.lead_id },
+        },
+      });
+    }
+
+    let promotedPhoneId: string | null = null;
+    await db.transaction(async () => {
+      await db.prepare("DELETE FROM phone_identity WHERE id = ?").run(phoneId);
+      if (phone.is_primary) {
+        const remaining = siblings.filter((s) => s.id !== phoneId);
+        const next = remaining.find((s) => s.e164) ?? remaining[0];
+        if (next) {
+          await db.prepare("UPDATE phone_identity SET is_primary = 1 WHERE id = ?").run(next.id);
+          promotedPhoneId = next.id;
+        }
+      }
+    });
+
+    return reply.code(200).send({
+      deleted: true,
+      leadId: phone.lead_id,
+      promotedPhoneId,
+    });
   });
 
   // === STAGES ===
