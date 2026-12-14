@@ -356,7 +356,9 @@ function renderLead(s: OverlayState, a: PanelActions, lead: CrmLeadCard): Child[
 
   // --- notes ---
   const notes = h("textarea", { "data-field": "notes", value: lead.notes, placeholder: "Add notes about this lead…", maxLength: 10000 });
-  commitOn(notes, lead.notes, (value) => a.patchLead({ notes: value }, "notes"), true);
+  // notesBase = what this panel showed; the server merges with a note saved meanwhile on the
+  // dashboard (or keeps both under a marker) instead of silently replacing it (2026-12-14).
+  commitOn(notes, lead.notes, (value) => a.patchLead({ notes: value, notesBase: lead.notes, notesOnConflict: "keep_both" }, "notes"), true);
   const notesSection = h(
     "div",
     { class: "section" },

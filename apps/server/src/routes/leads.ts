@@ -439,7 +439,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     scheduleDrain(db);
     if (!result.ok) {
       return reply.code(result.status).send({
-        error: { code: result.code, message: result.message, details: {} },
+        error: { code: result.code, message: result.message, details: result.details ?? {} },
       });
     }
 

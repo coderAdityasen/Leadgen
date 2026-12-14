@@ -7,11 +7,12 @@ import { emitAutomationEvent, scheduleDrain, type Origin } from "./automation.js
 import { enrollmentSummaryText, generateUlid } from "@leaddesk/shared";
 import { parseAndNormalizePhone } from "./phone.js";
 import { clockFor, followUpClock, followUpCondition, followUpCounts, parseFollowUpAt, parseFollowUpNote, parseFollowUpScope, decodeFollowUpCursor, encodeFollowUpCursor, type FollowUpClock, type FollowUpScope } from "./followUp.js";
+import { mergeNotes, NotesConflictError, parseNotesConcurrency } from "./leadNotes.js";
 import { addLeadTags, canonicalSource, normalizeTags, removeLeadTags, setLeadTags, tagsFor } from "./leadSource.js";
 
 export type Result<T> =
   | { ok: true; value: T }
-  | { ok: false; status: number; code: string; message: string };
+  | { ok: false; status: number; code: string; message: string; details?: Record<string, unknown> };
 
 const fail = (status: number, code: string, message: string) =>
   ({ ok: false, status, code, message }) as const;
@@ -605,6 +606,8 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
   if (b["notes"] !== undefined && (typeof b["notes"] !== "string" || b["notes"].length > 10000)) {
     return fail(400, "validation", "notes must be a string of at most 10,000 characters.");
   }
+  const notesCc = parseNotesConcurrency(b);
+  if (!notesCc.ok) return fail(400, "validation", notesCc.message);
   for (const flag of ["aiEnabled", "requireApproval", "automationPaused", "doNotMessage"]) {
     if (b[flag] !== undefined && typeof b[flag] !== "boolean") {
       return fail(400, "validation", `${flag} must be true or false.`);
@@ -650,7 +653,20 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
   const stageId = (b["stageId"] as string | undefined) ?? lead.stage_id;
   const stageChangedAt = stageId !== lead.stage_id ? now : lead.stage_changed_at ?? lead.created_at;
 
+  // Notes: merged against the row as it is inside the write lock, so two saves can't both win.
+  let notesValue: string = lead.notes;
+  try {
   await db.transaction(async () => {
+    if (typeof b["notes"] === "string") {
+      if (notesCc.base === null) {
+        notesValue = b["notes"];
+      } else {
+        const fresh = await db.prepare("SELECT notes FROM lead WHERE id = ?").get(leadId) as { notes: string | null } | undefined;
+        const m = mergeNotes(notesCc.base, b["notes"], fresh?.notes ?? "", notesCc.keepBoth);
+        if (m.kind !== "ok") throw new NotesConflictError(m.current, m.kind === "too_long");
+        notesValue = m.notes;
+      }
+    }
     await db.prepare(`
       UPDATE lead
       SET display_name = ?, notes = ?, stage_id = ?, ai_enabled = ?, require_approval = ?,
@@ -660,7 +676,7 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
       WHERE id = ?
     `).run(
       typeof b["displayName"] === "string" ? b["displayName"].trim() : lead.display_name,
-      typeof b["notes"] === "string" ? b["notes"] : lead.notes,
+      notesValue,
       stageId,
       flag("aiEnabled", lead.ai_enabled),
       flag("requireApproval", lead.require_approval),
@@ -714,6 +730,14 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
       `).run(now, leadId);
     }
   });
+  } catch (err) {
+    if (err instanceof NotesConflictError) {
+      return err.tooLong
+        ? { ok: false, status: 409, code: "notes_too_long", message: "Someone else changed these notes meanwhile and both versions together are longer than 10,000 characters. Shorten the notes and save again.", details: { currentNotes: err.current } }
+        : { ok: false, status: 409, code: "notes_conflict", message: "Someone else changed these notes after you opened them. Nothing was overwritten: choose what to keep.", details: { currentNotes: err.current } };
+    }
+    throw err;
+  }
 
   return { ok: true, value: null };
 }
