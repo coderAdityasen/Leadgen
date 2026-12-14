@@ -19,6 +19,43 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | S1 | Phone search: "098290 12345" / "0091…" found, second numbers on a lead searchable, duplicate-number errors name the lead (2026-12-09 complaint) | ✅ |
 | K1 | Delete a pipeline stage (leads move to a chosen stage, rules using it turned off); duplicate stage names refused (2026-12-10 complaint) | ✅ |
 | PD1 | Deleting a primary number left the lead with no primary; deleting the only number made the next message a new lead (2026-12-11 complaint) | ✅ |
+| NC1 | Lead notes saved from two screens: last save silently wiped the other (WhatsApp panel vs stale lead page); now merged or 409 with a choice (2026-12-14 complaint) | ✅ |
+
+## 2026-12-14: lead notes overwritten by a stale screen (NC1)
+
+Complaint (dental clinic, Indore, ~10,000 leads): the receptionist typed "wants Saturday 11am, mother
+also needs cleaning" in the WhatsApp panel. The doctor had the same lead page open on the dashboard
+since morning, added "quoted ₹18,000 aligners" and pressed Save Notes. The receptionist's note was
+gone and the Saturday slot was missed.
+
+**Bugs found**
+* **NC1a. Last notes save silently wins.** The lead page (`LeadDetailView.tsx` `saveNotes`) and the
+  WhatsApp panel (`overlay/panel.ts` notes `commitOn`) both send the whole `notes` text;
+  `updateLead` (`crm.ts`) wrote it with no check, so a screen opened earlier replaced newer notes.
+* **NC1b. The panel had no way to tell the server what it started from**: `background.ts` passed
+  only a fixed list of fields through to `PATCH /extension/crm/leads/:id`.
+* **NC1c. Lead page refresh compared against the new value.** `loadLead` ran
+  `setNotesText(prev => prev === savedNotesRef.current ? …)` and then set `savedNotesRef` to the new
+  server notes; React runs the updater later, so an untouched box kept the old text, showed
+  "Unsaved changes", and the next save put the old text back.
+
+**Solution**
+* `PATCH /leads/:id` and the panel route accept `notesBase` (the notes text the edit started from)
+  and `notesOnConflict` (`reject` default, or `keep_both`). New `src/leadNotes.ts` `mergeNotes`:
+  nobody else changed → save; both sides only appended → their text, then ours; same addition
+  twice → not repeated; real overlap → 409 `notes_conflict` with `details.currentNotes` (the whole
+  save, other fields too, is not applied); `keep_both` → current notes, then ours under
+  "[saved at the same time from another screen]"; merged result > 10,000 chars → 409 `notes_too_long`.
+  The merge reads the row inside the write transaction. Saves without `notesBase` replace as before
+  (API, import, merge).
+* Lead page: keeps the text the edit started from (`web/src/leadNotes.ts`), sends it, shows
+  "both are kept" after a server merge, and on 409 shows their current notes with
+  Keep both / Replace with mine / Discard mine. Typing during an in-flight save is kept.
+* WhatsApp panel: sends `notesBase` = the notes it showed and `keep_both`, so nothing typed there is
+  lost (field list moved to `extension/src/crmFields.ts`).
+* Route failures now pass `details` through (`routes/leads.ts`, `routes/extensionCrm.ts`).
+
+**Tests:** `tests/notesConflict.test.ts` (21). Full suite 333 passed + 1 skipped (334); libSQL 332 + 2 skipped; typecheck and build pass. No send-path change, so no fake-WhatsApp run.
 
 ## 2026-12-11: deleting a phone number broke the lead (PD1)
 

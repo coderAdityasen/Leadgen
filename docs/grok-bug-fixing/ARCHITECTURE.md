@@ -239,6 +239,15 @@ Full design and as-built notes: `AUTOMATION.md`.
   deleted and another number remains, promote the oldest remaining E.164 (else the oldest remaining).
 * **P3 must scope:** phone delete respects `leadScope`.
 
+## NC1 lead notes from two screens (done, 2026-12-14)
+
+* Optimistic check on notes only: clients send `notesBase`; `updateLead` merges inside the write
+  transaction (`leadNotes.ts` `mergeNotes`): unchanged → save, both appended → theirs + ours,
+  overlap → 409 `notes_conflict` (`details.currentNotes`) or `keep_both` (panel) under a marker.
+* Without `notesBase` the old replace behaviour is kept (API clients, import, merge).
+* Not a notes history/timeline: one text field still; a per-note activity log stays a possible
+  later step (would also need Phase 3 "who wrote it").
+
 ## Test plan
 
 | Layer | How |
