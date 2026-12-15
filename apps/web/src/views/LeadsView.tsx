@@ -20,6 +20,7 @@ import { LeadBoardTable } from "../components/LeadBoardTable.js";
 import { LeadMobileCard } from "../components/LeadCells.js";
 import { AddLeadModal } from "../components/AddLeadModal.js";
 import { ImportLeadsModal } from "../components/ImportLeadsModal.js";
+import { importDoneText } from "../importUpdate.js";
 import { downloadLeadsCsv, exportSummary, exportUrl } from "../leadExport.js";
 import { FilterPopover, DEFAULT_FILTERS, activeFilterCount, type BoardFilters, type TriState } from "../components/FilterPopover.js";
 import { ToastStack, useToasts } from "../components/Toast.js";
@@ -904,9 +905,9 @@ export function LeadsView() {
           stages={stages}
           defaultStageId={openStageId}
           onClose={() => setShowImport(false)}
-          onImported={(n) => {
+          onImported={(n, updated) => {
             setShowImport(false);
-            toast("success", `${n} lead${n === 1 ? "" : "s"} imported.`);
+            toast("success", importDoneText(n, updated));
             void loadBoard(true);
           }}
         />

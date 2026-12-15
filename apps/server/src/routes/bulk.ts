@@ -2,7 +2,8 @@
  * Phase 2 (scale): bulk actions on many leads in one request, and bulk import.
  *
  *  POST /leads/bulk    { ids?: string[], filter?: BoardFilter, action, patch?, sequenceId? }
- *  POST /leads/import  { csv?: string, rows?: ImportRow[], dryRun?: boolean, stageId?: string }
+ *  POST /leads/import  { csv?: string, rows?: ImportRow[], dryRun?: boolean, stageId?: string,
+ *                        existing?: "skip" | "update", runStageRules?: boolean }
  */
 import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
@@ -14,7 +15,8 @@ import { restoreLead } from "../leadRestore.js";
 import { emitAutomationEvent, scheduleDrain } from "../automation.js";
 import { parseAndNormalizePhone } from "../phone.js";
 import { csvToImportRows, type ImportRow } from "../csv.js";
-import { canonicalSource, ensureSourceOption, normalizeTags, setLeadTags, splitTagText } from "../leadSource.js";
+import { canonicalSource, ensureSourceOption, normalizeTags, setLeadTags, splitTagText, tagsFor } from "../leadSource.js";
+import { applyLeadUpdate, planChanges, planLeadUpdate, type ExistingLead, type LeadUpdatePlan } from "../importUpdate.js";
 
 export const BULK_MAX = 20_000;
 export const IMPORT_MAX_ROWS = 10_000;
@@ -144,9 +146,18 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
   app.post("/leads/import", { bodyLimit: 8 * 1024 * 1024 }, async (request, reply) => {
     const operator = await requireOperatorSession(request, reply);
     const db = app.db;
-    const body = (request.body ?? {}) as { csv?: unknown; rows?: unknown; dryRun?: unknown; stageId?: unknown; runNewLeadRules?: unknown };
+    const body = (request.body ?? {}) as {
+      csv?: unknown; rows?: unknown; dryRun?: unknown; stageId?: unknown; runNewLeadRules?: unknown;
+      existing?: unknown; runStageRules?: unknown;
+    };
     // Old leads from a spreadsheet should not all get a Welcome: new-lead rules are opt-in here.
     const runNewLeadRules = body.runNewLeadRules === true;
+    // U1: phones already in LeadDesk are skipped (default) or their leads are updated from the row.
+    if (body.existing !== undefined && body.existing !== "skip" && body.existing !== "update") {
+      return reply.code(400).send(bad('existing must be "skip" or "update".'));
+    }
+    const updateExisting = body.existing === "update";
+    const runStageRules = body.runStageRules === true;
 
     let rows: ImportRow[];
     let unknownColumns: string[] = [];
@@ -181,6 +192,10 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
 
     const invalid: { row: number; reason: string }[] = [];
     const duplicates: { row: number; phone: string; existingLeadId: string | null; archived?: boolean }[] = [];
+    // U1: a stage name the desk does not have used to drop the row into the default stage silently.
+    const unknownStages: { row: number; stage: string }[] = [];
+    let unknownStageCount = 0;
+    const unknownStageNames = new Set<string>();
     let invalidCount = 0;
     let duplicateCount = 0;
     // R1: duplicates whose existing lead is archived (restore them instead of re-importing).
@@ -188,7 +203,7 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
     const seen = new Map<string, number>();
     const toCreate: {
       row: number; e164: string; name: string | null; email: string | null; company: string | null; notes: string; stageId: string;
-      source: string | null; campaign: string | null; tags: string[];
+      explicitStageId: string | null; source: string | null; campaign: string | null; tags: string[];
     }[] = [];
     const newSources = new Set<string>();
 
@@ -239,9 +254,15 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       }
       seen.set(e164, rowNo);
       const stageRaw = str(r.stage, 100);
-      const stageId = stageRaw
-        ? stageByName.get(stageRaw.toLowerCase()) ?? (stageIds.has(stageRaw) ? stageRaw : defaultStageId)
-        : defaultStageId;
+      const explicitStageId = stageRaw
+        ? stageByName.get(stageRaw.replace(/\s+/g, " ").toLowerCase()) ?? (stageIds.has(stageRaw) ? stageRaw : null)
+        : null;
+      if (stageRaw && !explicitStageId) {
+        unknownStageCount++;
+        unknownStageNames.add(stageRaw);
+        if (unknownStages.length < LIST_LIMIT) unknownStages.push({ row: rowNo, stage: stageRaw });
+      }
+      const stageId = explicitStageId ?? defaultStageId;
       toCreate.push({
         row: rowNo,
         e164,
@@ -250,6 +271,7 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
         company: str(r.company, 200) || null,
         notes: str(r.notes, 10_000),
         stageId,
+        explicitStageId,
         source,
         campaign: str(r.campaign, 120) || null,
         tags,
@@ -266,14 +288,71 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
         .all(...chunk) as { e164: string; lead_id: string; archived_at: number | null; merged_into: string | null }[];
       for (const h of hits) existing.set(h.e164, { leadId: h.lead_id, archived: Boolean(h.archived_at) && !h.merged_into });
     }
+    const matched: { c: (typeof toCreate)[number]; leadId: string }[] = [];
     const fresh = toCreate.filter((c) => {
       const hit = existing.get(c.e164);
       if (!hit) return true;
       duplicateCount++;
       if (hit.archived) archivedDuplicateIds.add(hit.leadId);
+      else matched.push({ c, leadId: hit.leadId });
       if (duplicates.length < LIST_LIMIT) duplicates.push({ row: c.row, phone: c.e164, existingLeadId: hit.leadId, archived: hit.archived });
       return false;
     });
+
+    // U1: plan updates for live leads (archived ones are offered for restore, not edited).
+    const updates: { lead: ExistingLead; plan: LeadUpdatePlan; row: number }[] = [];
+    const updated: { row: number; leadId: string; changes: string[] }[] = [];
+    const kept: { row: number; leadId: string; fields: string[] }[] = [];
+    let unchangedCount = 0;
+    let keptCount = 0;
+    let tagsDroppedCount = 0;
+    let notesTooLongCount = 0;
+    if (updateExisting && matched.length > 0) {
+      const leads = new Map<string, ExistingLead & { merged_into: string | null }>();
+      const ids = [...new Set(matched.map((m) => m.leadId))];
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400);
+        const rows = await db
+          .prepare(`SELECT id, display_name, name_is_placeholder, email, company, notes, stage_id, source, campaign, merged_into
+                    FROM lead WHERE id IN (${chunk.map(() => "?").join(", ")})`)
+          .all(...chunk) as (ExistingLead & { merged_into: string | null })[];
+        for (const r of rows) leads.set(r.id, r);
+      }
+      const tags = await tagsFor(db, ids);
+      // Two rows for two numbers of the same lead: the second sees the first one's changes.
+      const planned = new Map<string, { lead: ExistingLead; tags: string[] }>();
+      for (const m of matched) {
+        const base = leads.get(m.leadId);
+        if (!base || base.merged_into) continue;
+        const state = planned.get(m.leadId) ?? { lead: { ...base }, tags: [...(tags.get(m.leadId) ?? [])] };
+        const source = m.c.source ? (await canonicalSource(db, m.c.source)) ?? m.c.source : null;
+        const plan = planLeadUpdate(state.lead, state.tags, {
+          name: m.c.name, email: m.c.email, company: m.c.company, notes: m.c.notes,
+          explicitStageId: m.c.explicitStageId, source, campaign: m.c.campaign, tags: m.c.tags,
+        });
+        if (plan.tagsDropped) tagsDroppedCount++;
+        if (plan.notesTooLong) notesTooLongCount++;
+        if (plan.kept.length) {
+          keptCount++;
+          if (kept.length < LIST_LIMIT) kept.push({ row: m.c.row, leadId: m.leadId, fields: plan.kept });
+        }
+        if (!planChanges(plan)) {
+          unchangedCount++;
+          continue;
+        }
+        const changes: string[] = [];
+        if (plan.displayName !== undefined) { state.lead.display_name = plan.displayName; state.lead.name_is_placeholder = 0; changes.push("name"); }
+        for (const k of ["email", "company", "source", "campaign", "notes"] as const) {
+          if (plan[k] !== undefined) { state.lead[k] = plan[k]!; changes.push(k); }
+        }
+        if (plan.stageId !== undefined) { state.lead.stage_id = plan.stageId; changes.push("stage"); }
+        if (plan.addTags.length) { state.tags.push(...plan.addTags); changes.push("tags"); }
+        planned.set(m.leadId, state);
+        updates.push({ lead: state.lead, plan, row: m.c.row });
+        if (updated.length < LIST_LIMIT) updated.push({ row: m.c.row, leadId: m.leadId, changes });
+      }
+    }
+    const updatedLeadIds = new Set(updates.map((u) => u.lead.id));
 
     const dryRun = body.dryRun === true;
     let created = 0;
@@ -282,6 +361,7 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       const canonical = new Map<string, string>();
       for (const s of newSources) canonical.set(s.toLowerCase(), await ensureSourceOption(db, s));
       for (const c of fresh) if (c.source) c.source = canonical.get(c.source.toLowerCase()) ?? c.source;
+      for (const u of updates) if (u.plan.source) u.plan.source = canonical.get(u.plan.source.toLowerCase()) ?? u.plan.source;
       const now = Date.now();
       for (let i = 0; i < fresh.length; i += CHUNK) {
         const chunk = fresh.slice(i, i + CHUNK);
@@ -308,7 +388,19 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
-    if (!dryRun && runNewLeadRules) scheduleDrain(db);
+    let updatedCount = 0;
+    if (!dryRun && updates.length > 0) {
+      const now = Date.now();
+      for (let i = 0; i < updates.length; i += CHUNK) {
+        const chunk = updates.slice(i, i + CHUNK);
+        await db.transaction(async () => {
+          for (const u of chunk) await applyLeadUpdate(db, u.lead, u.plan, now, { runStageRules });
+        });
+      }
+      updatedCount = updatedLeadIds.size;
+    }
+
+    if (!dryRun && (runNewLeadRules || (runStageRules && updates.some((u) => u.plan.stageId !== undefined)))) scheduleDrain(db);
     return reply.code(200).send({
       dryRun,
       total: rows.length,
@@ -318,6 +410,18 @@ export const bulkRoutes: FastifyPluginAsync = async (app) => {
       archivedDuplicateCount: archivedDuplicateIds.size,
       archivedDuplicateIds: [...archivedDuplicateIds].slice(0, BULK_MAX),
       invalidCount,
+      existing: updateExisting ? "update" : "skip",
+      updated: dryRun ? 0 : updatedCount,
+      wouldUpdate: updatedLeadIds.size,
+      unchangedCount,
+      updatedRows: updated,
+      keptCount,
+      kept,
+      tagsDroppedCount,
+      notesTooLongCount,
+      unknownStageCount,
+      unknownStageNames: [...unknownStageNames].slice(0, 50),
+      unknownStages,
       duplicates,
       invalid,
       unknownColumns,
