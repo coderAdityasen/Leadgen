@@ -20,6 +20,44 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | K1 | Delete a pipeline stage (leads move to a chosen stage, rules using it turned off); duplicate stage names refused (2026-12-10 complaint) | ✅ |
 | PD1 | Deleting a primary number left the lead with no primary; deleting the only number made the next message a new lead (2026-12-11 complaint) | ✅ |
 | NC1 | Lead notes saved from two screens: last save silently wiped the other (WhatsApp panel vs stale lead page); now merged or 409 with a choice (2026-12-14 complaint) | ✅ |
+| U1 | CSV import can update leads already in LeadDesk (fill blanks, add tags, append notes, move stage); unknown stage names reported (2026-12-15 complaint) | ✅ |
+
+## 2026-12-15: re-importing the updated sheet changed nothing (U1)
+
+Complaint (rooftop solar installer, Nagpur, ~10,000 leads): the surveyors' Google Sheet was exported
+with new tags ("3kw", "subsidy"), emails, survey notes and Stage = "Survey Done" for 2,900 leads
+that were already in LeadDesk from the Meta import. The import preview said "2,900 duplicates
+skipped", the Import button stayed disabled (0 new leads), and nothing on the board changed. 412
+rows with "Survey Pending" (a stage the desk calls "Survey Booked") would have gone silently into
+the first stage.
+
+**Bugs found**
+* **U1a. Import could only create leads.** `POST /leads/import` (`routes/bulk.ts`) dropped every
+  row whose phone was already on a lead (`existing` map → `duplicates`), so a refreshed sheet could
+  not add tags, emails, notes or stage changes. The modal (`ImportLeadsModal.tsx`) disabled the
+  button when `wouldCreate === 0`.
+* **U1b. Unknown stage names were silent.** `stageByName.get(...) ?? defaultStageId` put rows with
+  a misspelt / missing stage name into the default stage with no warning.
+
+**Solution**
+* `existing: "update"` (modal: "Phones already in LeadDesk: Skip / Update those leads"). New
+  `src/importUpdate.ts`: fills the name only if it is still a placeholder, email / company /
+  source / campaign only if blank (different values are listed as `kept`, never overwritten), adds
+  tags up to 20, appends row notes once (≤ 10,000 chars), moves the stage only when the row names a
+  known stage. Archived leads are not edited (restore offer stays); merged leads skipped; two
+  numbers of one lead fold into one update. Dry run returns `wouldUpdate`, `unchangedCount`,
+  `keptCount`, `updatedRows` (what changes per row).
+* Stage moves are quiet unless `runStageRules: true` ("Run stage rules for leads the file moves"),
+  which emits `stage_entered` with origin `import`.
+* Unknown stage names: `unknownStageCount`, `unknownStageNames`, `unknownStages` (row list) and an
+  amber warning in the preview; new leads still go to the chosen default stage, existing leads are
+  not moved.
+* Button "Import 300 new, update 2,900" / "Update 2,900 leads"; toast says how many were updated
+  (`web/src/importUpdate.ts`).
+
+**Tests:** `tests/importUpdate.test.ts` (13, incl. a 10,000-row update in one request). Full suite
+346 passed + 1 skipped (347); libSQL 345 + 2 skipped; typecheck and build pass. No send-path change,
+so no fake-WhatsApp run.
 
 ## 2026-12-14: lead notes overwritten by a stale screen (NC1)
 

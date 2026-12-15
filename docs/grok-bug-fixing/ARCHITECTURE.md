@@ -248,6 +248,20 @@ Full design and as-built notes: `AUTOMATION.md`.
 * Not a notes history/timeline: one text field still; a per-note activity log stays a possible
   later step (would also need Phase 3 "who wrote it").
 
+## U1 import updates existing leads (done, 2026-12-15)
+
+* `POST /leads/import` takes `existing: "skip" | "update"` (default `skip`, old behaviour) and
+  `runStageRules` (opt-in, like `runNewLeadRules`). Planning is pure (`importUpdate.ts`
+  `planLeadUpdate`); writes go in 500-row transactions (`applyLeadUpdate`).
+* Fill-only: name only while `name_is_placeholder`, email / company / source / campaign only when
+  blank; different values are reported as `kept`, never overwritten. Tags are added (20 cap),
+  notes appended once (10,000 cap), stage moved only when the row names a known stage.
+* Archived and merged leads are not edited (archived ones stay in the restore offer). Two rows
+  for two numbers of one lead fold into one update.
+* Unknown stage names are reported (`unknownStageCount/Names`, per-row list) instead of silently
+  landing in the default stage.
+* Not done: per-column "overwrite" choice, clearing fields from a sheet, do-not-message column.
+
 ## Test plan
 
 | Layer | How |
