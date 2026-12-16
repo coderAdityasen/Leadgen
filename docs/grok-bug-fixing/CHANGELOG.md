@@ -26,9 +26,9 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 ## 2026-12-16: drips went out on Sunday and on holidays (W1)
 
 Complaint (CA firm, Indore, ~10,000 leads/clients, 3 staff): the GST/TDS reminder sequence sent
-"documents aaj hi bhej dijiye" on Sunday morning and on 25 Dec. Clients called a closed office, one
-regular client (Rakesh Jain) complained it looked like spam; on Monday the office had no record of
-which reminders had gone out on the off day. Quiet hours only had a daily HH:MM window.
+"documents aaj hi bhej dijiye" on Sunday (13 Dec) morning; clients called a closed office and a
+regular client (Rakesh Jain) said it looked like spam. The same would happen on 25 Dec and every
+other holiday. Quiet hours only had a daily HH:MM window.
 
 **Bugs found**
 * **W1a. No weekly off / holidays for drips.** `policy.ts` `quietHoursCover` only checks a daily
