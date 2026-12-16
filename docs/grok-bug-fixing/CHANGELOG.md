@@ -21,6 +21,51 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | PD1 | Deleting a primary number left the lead with no primary; deleting the only number made the next message a new lead (2026-12-11 complaint) | ✅ |
 | NC1 | Lead notes saved from two screens: last save silently wiped the other (WhatsApp panel vs stale lead page); now merged or 409 with a choice (2026-12-14 complaint) | ✅ |
 | U1 | CSV import can update leads already in LeadDesk (fill blanks, add tags, append notes, move stage); unknown stage names reported (2026-12-15 complaint) | ✅ |
+| W1 | Drip days off: weekly off days + holiday dates; drips move to the next working morning, manual/scheduled/AI replies unaffected (2026-12-16 complaint) | ✅ |
+
+## 2026-12-16: drips went out on Sunday and on holidays (W1)
+
+Complaint (CA firm, Indore, ~10,000 leads/clients, 3 staff): the GST/TDS reminder sequence sent
+"documents aaj hi bhej dijiye" on Sunday morning and on 25 Dec. Clients called a closed office, one
+regular client (Rakesh Jain) complained it looked like spam; on Monday the office had no record of
+which reminders had gone out on the off day. Quiet hours only had a daily HH:MM window.
+
+**Bugs found**
+* **W1a. No weekly off / holidays for drips.** `policy.ts` `quietHoursCover` only checks a daily
+  window; `desk_policy` has no day-of-week or date fields. Enrollment (`routes/sequences.ts`
+  `enrollLeadInSequence`), next step after ack (`routes/extensionOutbound.ts`) and the claim
+  (`queue.ts` `claimNext`) all used it, so a step that fell on Sunday / a holiday went out.
+* **W1b (found while building). Rolling past a long quiet window was O(minutes) with a new
+  `Intl.DateTimeFormat` per minute** (`nextOpenAtOrAfter` minute loop). Fine per message, but
+  re-timing a 10k-row backlog would take minutes; the new `nextDripOpen` jumps straight to the
+  quiet end and caches formatters (1,203 rows re-timed in ~0.4 s in tests; same results as the old
+  loop, checked across a US DST change).
+
+**Solution**
+* Migration 016: `desk_policy.closed_weekdays` ("0" = Sunday … "6") and `closed_dates`
+  (YYYY-MM-DD in the desk timezone). `GET/PUT /desk-policy` `closedWeekdays: number[]`,
+  `closedDates: string[]` (validated; all 7 days off refused; ≤ 100 dates).
+* New `src/dripDays.ts`: `dayOffReason`, `nextDripOpen` (skips days off, then quiet hours, repeats),
+  `dripDayStatus`. Sequence rows only: enrollment and next-step due times use `nextDripOpen`;
+  `claimNext` moves a due drip found on a day off to the next open working minute (kept queued,
+  never expired by this). Manual sends, scheduled messages (time picked by the operator) and AI
+  replies to a customer who wrote in are not held.
+* Saving new days off / quiet hours re-times already-queued future drips (`src/dripRetime.ts`,
+  500-row pages, only moves later); the response has `dripsRetimed`, Settings shows it.
+* `/status` `dripDays` (closedToday, reason, reopensAt, upcoming holidays); dashboard note
+  "Drip messages are paused: Sunday is your weekly off … They start again Mon, 9:30 am".
+* Settings → "Drip Days Off": weekday toggles, holiday date picker / paste list, past holidays hidden.
+
+**Tests:** `tests/dripDaysOff.test.ts` (15: parsing/validation, IST weekday at midnight edges,
+Sunday→Monday 09:30, holiday + Sunday chain, claim on Sunday holds drip but sends manual, next step
+after ack skips 25–27 Dec, re-time on save (manual/scheduled untouched), 1,203-row paging, /status,
+web helpers). `db.test.ts` migration count 15 → 16. Full suite 361 passed + 1 skipped (362);
+libSQL 360 + 2 skipped; typecheck and build pass; fake-WhatsApp e2e (this branch's server +
+extension) 34 PASS, 0 FAIL, 0 findings.
+
+**Known limits:** removing a holiday does not pull already-moved drips earlier (they go the next
+working day); the backlog-days estimate on the dashboard still divides by the daily cap and ignores
+days off; no per-sequence override (a sequence that should run on Sundays too).
 
 ## 2026-12-15: re-importing the updated sheet changed nothing (U1)
 

@@ -262,6 +262,14 @@ Full design and as-built notes: `AUTOMATION.md`.
   landing in the default stage.
 * Not done: per-column "overwrite" choice, clearing fields from a sheet, do-not-message column.
 
+## W1 drip days off (done, 2026-12-16)
+
+* `desk_policy.closed_weekdays` / `closed_dates` (migration 016). Applies to `kind = 'sequence'`
+  rows only; the single gate is `dripDays.ts` `nextDripOpen` (enroll, next step, claim, re-time on
+  policy save). Quiet hours keep applying on working days.
+* Not done: per-sequence "also on days off" switch, holiday calendar import, backlog-days estimate
+  that skips days off.
+
 ## Test plan
 
 | Layer | How |
