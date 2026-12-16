@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api.js";
+import { WEEKDAY_SHORT, addHolidayDates, holidayLabel, removeHolidayDate, toggleWeekday, upcomingHolidays } from "../dripDays.js";
 
 interface PolicyData {
   quietHoursEnabled: boolean;
@@ -17,6 +18,9 @@ interface PolicyData {
   automationRulesPaused?: boolean;
   defaultInboundSource?: string | null;
   nameFallback?: string;
+  closedWeekdays?: number[];
+  closedDates?: string[];
+  dripsRetimed?: number;
   sendingKillSwitch: boolean;
   aiKillSwitch: boolean;
 }
@@ -34,6 +38,11 @@ export function SettingsView() {
   const [pwdMsg, setPwdMsg] = useState<string | null>(null);
   const [pwdErr, setPwdErr] = useState<string | null>(null);
   const [pwdSubmitting, setPwdSubmitting] = useState(false);
+
+  // W1: holiday date being typed / picked
+  const [holidayInput, setHolidayInput] = useState("");
+  const [holidayErr, setHolidayErr] = useState<string | null>(null);
+  const [showPastHolidays, setShowPastHolidays] = useState(false);
 
   const loadPolicy = async () => {
     setLoading(true);
@@ -68,10 +77,13 @@ export function SettingsView() {
       const res = await apiRequest<PolicyData>("/api/v1/desk-policy", {
         method: "PUT",
         // Kill switches are env-driven on the server and ignored on PUT.
-        body: JSON.stringify({ ...policy, sendingKillSwitch: undefined, aiKillSwitch: undefined }),
+        body: JSON.stringify({ ...policy, sendingKillSwitch: undefined, aiKillSwitch: undefined, dripsRetimed: undefined }),
       });
       setPolicy(res);
-      setSuccess("Desk policy and safety guardrails saved successfully.");
+      setSuccess(
+        "Desk policy and safety guardrails saved successfully." +
+          (res.dripsRetimed ? ` ${res.dripsRetimed} queued drip message${res.dripsRetimed === 1 ? "" : "s"} moved off your days off.` : "")
+      );
       setTimeout(() => setSuccess(null), 3000);
     } catch (err: unknown) {
       setError((err as { message?: string }).message || "Failed to save policy");
@@ -200,6 +212,82 @@ export function SettingsView() {
               </div>
             </div>
           )}
+        </div>
+
+        {/* W1: Drip days off (weekly off + holidays) */}
+        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-5">
+          <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Drip Days Off</h2>
+          <p className="text-sm text-slate-500 dark:text-slate-400">
+            Sequence (drip) messages are not sent on these days (desk timezone). They move to the next working morning.
+            Your manual messages, scheduled messages and AI replies to customers who write in still go.
+          </p>
+          <div>
+            <span className="text-xs font-bold text-slate-500 dark:text-slate-400 block mb-1.5 uppercase tracking-wider">Weekly off</span>
+            <div className="flex flex-wrap gap-2">
+              {WEEKDAY_SHORT.map((label, day) => {
+                const on = (policy.closedWeekdays ?? []).includes(day);
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    aria-pressed={on}
+                    onClick={() => setPolicy({ ...policy, closedWeekdays: toggleWeekday(policy.closedWeekdays ?? [], day) })}
+                    className={`px-3 py-1.5 rounded-lg text-sm font-medium border ${on ? "bg-rose-600 text-white border-rose-600" : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-300 dark:border-slate-700"}`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <div>
+            <span className="text-xs font-bold text-slate-500 dark:text-slate-400 block mb-1.5 uppercase tracking-wider">Holidays</span>
+            <div className="flex flex-wrap gap-2 items-center">
+              <input
+                type="date"
+                value={holidayInput}
+                onChange={(e) => setHolidayInput(e.target.value)}
+                className="px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-sm"
+              />
+              <button
+                type="button"
+                className="btn btn-secondary text-sm px-4 py-2 rounded-lg"
+                onClick={() => {
+                  const r = addHolidayDates(policy.closedDates ?? [], holidayInput);
+                  setHolidayErr(r.invalid.length ? `Not a date: ${r.invalid.join(", ")}` : null);
+                  setPolicy({ ...policy, closedDates: r.dates });
+                  setHolidayInput("");
+                }}
+              >
+                Add holiday
+              </button>
+              {holidayErr && <span className="text-xs text-rose-600">{holidayErr}</span>}
+            </div>
+            <div className="flex flex-wrap gap-2 mt-3">
+              {(showPastHolidays
+                ? policy.closedDates ?? []
+                : upcomingHolidays(policy.closedDates ?? [], new Date().toLocaleDateString("en-CA"))
+              ).map((d) => (
+                <span key={d} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 dark:bg-amber-900/40 text-amber-800 dark:text-amber-200 text-xs">
+                  {holidayLabel(d)}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${d}`}
+                    onClick={() => setPolicy({ ...policy, closedDates: removeHolidayDate(policy.closedDates ?? [], d) })}
+                    className="ml-1 font-bold"
+                  >
+                    ×
+                  </button>
+                </span>
+              ))}
+              {(policy.closedDates ?? []).length === 0 && <span className="text-xs text-slate-400">No holidays added.</span>}
+            </div>
+            {(policy.closedDates ?? []).length > 0 && (
+              <button type="button" className="text-xs text-indigo-600 mt-2" onClick={() => setShowPastHolidays(!showPastHolidays)}>
+                {showPastHolidays ? "Hide past holidays" : "Show past holidays too"}
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Rate Limiting & Delays Card */}

@@ -1,12 +1,9 @@
 import type { Db } from "../db.js";
 import type { FastifyPluginAsync } from "fastify";
+import { nextDripOpen } from "../dripDays.js";
 import { enrollmentSummaryText, generateUlid } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
-import {
-  quietHoursCover,
-  nextOpenMinute,
-  type DeskPolicy,
-} from "../policy.js";
+import { type DeskPolicy } from "../policy.js";
 
 import { invalidTemplateToken, renderTemplate, unfilledPlaceholders, type NameSource } from "../template.js";
 
@@ -636,10 +633,8 @@ export async function enrollLeadInSequence(
 
   // Resuming later in the sequence: the chosen step goes out now (subject to quiet hours/caps).
   const earliestDueAt = now + (startPosition > 0 ? 0 : step0.delay_seconds * 1000);
-  let dueAt = earliestDueAt;
-  if (quietHoursCover(earliestDueAt, policy, tz)) {
-    dueAt = nextOpenMinute(earliestDueAt, policy, tz);
-  }
+  // Quiet hours, weekly off days and holidays (W1) move a drip message to the next open minute.
+  const dueAt = nextDripOpen(earliestDueAt, policy, tz);
 
   const concreteBody = renderStepBody(step0.body, lead, policy.name_fallback);
   const enrollmentId = generateUlid("enr");

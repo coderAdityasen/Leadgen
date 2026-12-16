@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { apiRequest } from "../api.js";
 import { followUpLabel } from "../followUp.js";
+import { dripDayNote } from "../dripDays.js";
 import { useRouter } from "../router.js";
 import { ServicesModal } from "../components/ServicesModal.js";
 
@@ -39,6 +40,12 @@ interface StatusOverview {
     backlogDays: number | null;
     backlogWarning: boolean;
   };
+  dripDays?: {
+    closedToday: boolean;
+    reason: "weekly_off" | "holiday" | null;
+    weekday: string;
+    reopensAt: string | null;
+  } | null;
   ai: {
     keySet: boolean;
     consecutiveFailures: number;
@@ -176,6 +183,11 @@ export function DashboardView() {
       {/* Services Modal Drawer */}
       <ServicesModal isOpen={servicesModalOpen} onClose={() => setServicesModalOpen(false)} />
 
+      {dripDayNote(status?.dripDays) && (
+        <div className="p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 text-sm">
+          {dripDayNote(status?.dripDays)}
+        </div>
+      )}
       {status?.automation?.backlogWarning && (
         <div role="alert" className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-sm dark:bg-amber-950/40 dark:border-amber-900 dark:text-amber-200 flex flex-wrap items-center gap-3">
           <span className="flex-1">
