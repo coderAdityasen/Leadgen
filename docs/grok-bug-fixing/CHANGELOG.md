@@ -23,6 +23,45 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | U1 | CSV import can update leads already in LeadDesk (fill blanks, add tags, append notes, move stage); unknown stage names reported (2026-12-15 complaint) | ✅ |
 | W1 | Drip days off: weekly off days + holiday dates; drips move to the next working morning, manual/scheduled/AI replies unaffected (2026-12-16 complaint) | ✅ |
 | MO1 / SR1 | Manual outgoing WhatsApp message to a new number no longer creates a lead; per-sequence "Stop sequence when lead replies" (2026-12-17) | ✅ |
+| RF1 | Retrying a failed sequence step left the sequence stopped, so later steps never went (2026-12-17 complaint, diagnostic lab) | ✅ |
+
+## 2026-12-17: Retry on a failed sequence step did not continue the sequence (RF1)
+
+Complaint (diagnostic lab, Indore, ~10,000 leads/patients, small sales team): step 1 of the
+"Report ready / follow-up" sequence failed for some patients (WhatsApp Web could not open the
+chat / number not on WhatsApp). Staff fixed the problem and pressed Retry on the Outbound Queue.
+The failed step went out, but the later reminders never came.
+
+**Bugs found**
+* **RF1a. Retry left the enrollment stopped.** A permanent failure (`routes/extensionOutbound.ts`
+  `/fail`, non-transient) marks the row `failed` and stops the enrollment with `step_failed`.
+  `POST /outbound/:id/retry` (`routes/outbound.ts`) only set the row back to `queued`. When the
+  retried step was acked, the ack only advances an enrollment `WHERE status = 'active'`, so the
+  next step was never queued and the sequence stayed "stopped: a message could not be sent".
+  Reproduced with a throwaway test before the fix.
+* **RF1b. Retry could resend a drip step after the lead replied.** If the lead replied while the
+  step was claimed, the reply stopped the enrollment as `replied`; the later permanent failure
+  left that reason alone, but Retry still put the step back in the queue.
+* **RF1c. Retry ignored a reply that came after the failure.** While stopped, a reply is not
+  recorded on the enrollment, so nothing stopped the retried drip step from going.
+
+**Solution**
+* New `apps/server/src/retrySequence.ts` `planSequenceRetry`, used by `POST /outbound/:id/retry`
+  inside one transaction:
+  * enrollment stopped with `step_failed`: re-queue the step and set the enrollment back to
+    `active` (stopped_at / stop_reason cleared), so the ack queues the next step as usual.
+    Not reactivated when the lead replied after the failure and the sequence (or the desk
+    default) stops on reply, or when the lead was put in another sequence since (the retried
+    step is still sent, but later steps are not queued; `sequenceResumed: false`).
+  * lead archived / do-not-message: 409 `lead_archived` / `do_not_message`, nothing re-queued.
+  * enrollment ended for any other reason (`replied`, `opted_out`, `cancelled`, `expired`, ...):
+    409 `sequence_ended`, nothing re-queued.
+  * response adds `sequenceResumed` (true/false) for sequence rows.
+* Manual, scheduled and AI rows retry exactly as before. `needs_review` sequence rows keep their
+  still-active enrollment (unchanged).
+* Not done: the Queue page does not yet show `sequenceResumed`; bulk retry of all failed steps.
+
+Tests: tests/retryFailedStep.test.ts (9).
 
 ## 2026-12-17: manual outgoing messages created leads; stop-on-reply per sequence (MO1, SR1)
 

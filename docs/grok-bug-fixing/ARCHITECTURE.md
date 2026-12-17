@@ -281,6 +281,16 @@ Full design and as-built notes: `AUTOMATION.md`.
   (stop_on_reply ?? desk_policy.stop_sequence_on_reply ?? 1) is false, and cancels queued rows
   per stopped enrollment. Opt-out keeps stopping all enrollments and cancelling all queued rows.
 
+## RF1 retrying a failed sequence step (done, 2026-12-17)
+
+* `retrySequence.ts` `planSequenceRetry` decides on `POST /outbound/:id/retry`: a sequence row
+  whose enrollment is `stopped` / `step_failed` reactivates that enrollment in the same
+  transaction as the re-queue, unless the lead replied after the failure (and the sequence stops
+  on reply), joined another sequence, or is archived / do-not-message. Other end reasons refuse
+  the retry (409 `sequence_ended`).
+* The ack path is unchanged: it advances any active enrollment, so a reactivated one continues.
+* Not done: Queue page hint when a retry did not resume the sequence; bulk retry.
+
 ## Test plan
 
 | Layer | How |
