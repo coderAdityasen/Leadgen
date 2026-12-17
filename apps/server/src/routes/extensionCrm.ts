@@ -22,7 +22,7 @@ import { scheduleDrain } from "../automation.js";
 
 function sendFailure(reply: FastifyReply, result: Extract<Result<unknown>, { ok: false }>) {
   return reply.code(result.status).send({
-    error: { code: result.code, message: result.message, details: {} },
+    error: { code: result.code, message: result.message, details: result.details ?? {} },
   });
 }
 

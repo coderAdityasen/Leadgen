@@ -3,7 +3,8 @@ import { requireExtensionDevice, sha256 } from "../auth.js";
 import { claimNext, type OutboundQueueRow } from "../queue.js";
 import { sequenceHasNoReplyRule } from "../automation.js";
 import { generateUlid } from "@leaddesk/shared";
-import { quietHoursCover, nextOpenMinute, type DeskPolicy } from "../policy.js";
+import { type DeskPolicy } from "../policy.js";
+import { nextDripOpen } from "../dripDays.js";
 import { recipientWidMatches } from "../recipient.js";
 import { renderStepBody } from "./sequences.js";
 import { accountCanSend } from "../billing.js";
@@ -210,10 +211,8 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
 
                   const policy = await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as DeskPolicy;
                   const earliestDueAt = now + (nextStep.delay_seconds * 1000);
-                  let dueAt = earliestDueAt;
-                  if (quietHoursCover(earliestDueAt, policy, tz)) {
-                    dueAt = nextOpenMinute(earliestDueAt, policy, tz);
-                  }
+                  // Quiet hours, weekly off days and holidays (W1).
+                  const dueAt = nextDripOpen(earliestDueAt, policy, tz);
 
                   const concreteBody = renderStepBody(nextStep.body, lead, policy.name_fallback);
                   const nextOutboundId = generateUlid("out");

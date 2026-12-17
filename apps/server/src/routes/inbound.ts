@@ -6,6 +6,7 @@ import { quietHoursCover, type DeskPolicy } from "../policy.js";
 import { applyInboundRules, type InboundRuleOutcome } from "../optOut.js";
 import { emitAutomationEvent, onCustomerMessage, scheduleDrain } from "../automation.js";
 import { defaultInboundSource, placeholderName } from "../crm.js";
+import { reopenArchivedOnMessage } from "../leadRestore.js";
 import {
   type AiSettingsRow,
   decryptApiKey,
@@ -306,6 +307,14 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
+    // Our own manual message to a number that is not in LeadDesk is not an enquiry: do not
+    // create a lead for it, log nothing, trigger nothing. Only a message FROM the person
+    // (fromMe false) creates a new lead. An existing lead keeps the behaviour below.
+    if (fromMe && !knownLeadId) {
+      request.log.info({ waMessageId: body.waMessageId }, "desk.inbound.outbound_unknown_contact");
+      return reply.code(200).send({ stored: false, reason: "outbound_unknown_contact" });
+    }
+
     // Lead resolution: match by lid, then jid, then E.164; create the lead otherwise.
     // Runs in one transaction so a failed phone insert never leaves a phoneless lead.
     const resolved = await db.transaction(async () => {
@@ -404,7 +413,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       `).run(phoneId, newLeadId, e164, contactJid, contactLid, now);
 
       // A WhatsApp message from someone new: "new lead" rules (e.g. Welcome). Our own (fromMe)
-      // message to a new number creates the lead but is not an enquiry.
+      // message to a new number never gets here: it is ignored above (outbound_unknown_contact).
       if (!fromMe) await emitAutomationEvent(db, { type: "lead_created", leadId: newLeadId, origin: "inbound" }, now);
 
       return {
@@ -424,6 +433,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     // in their own transaction first, so a stop stuck even when the message itself was then
     // refused (duplicate WhatsApp id) — the drip ended on a "reply" that was never stored.
     let ruleOutcome: InboundRuleOutcome = null;
+    let restored = false;
     if (!fromMe) {
       // SELECT * (not named columns): a desk_policy column missing on this database must not
       // turn every customer message into a 500 that is never stored (bug N11). Missing keys
@@ -452,6 +462,11 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
           } catch (err) {
             // Still store the message; the failure is logged so it can be fixed.
             request.log.error({ err, leadId }, "desk.inbound.rules_failed");
+          }
+          // R1: an archived lead that writes again comes back onto the board (and into today's
+          // call list). A STOP keeps it archived; so do do-not-message and merged-away leads.
+          if (ruleOutcome !== "opted_out" && resolved.leadRow?.archived_at) {
+            restored = await reopenArchivedOnMessage(db, { leadId, text: textBody, waTimestampMs, nowMs: now });
           }
           // Automation: replied_at on the enrollment, close a no-reply wait, lead_replied event.
           // Uses the timestamps from before this message moves last_inbound_at forward.
@@ -482,9 +497,10 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
           outboundId: existingRow?.outbound_id ?? null,
         });
       }
-      if (ruleOutcome) {
+      if (ruleOutcome || restored) {
         leadRow = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as any;
       }
+      if (restored) request.log.info({ leadId }, "desk.inbound.archived_lead_restored");
       scheduleDrain(db);
     }
 

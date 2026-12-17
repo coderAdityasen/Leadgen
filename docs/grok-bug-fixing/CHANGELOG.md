@@ -14,6 +14,372 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | F1 | Follow-up reminders: date + note per lead, today's call list, overdue count, board filter (2026-12-04 complaint) | ✅ |
 | N11–N15 | Live schema drift heal (Settings 500, STOP/inbound broken), editable in-use sequences, greeting/placeholder fixes, STOP ≠ reply | ✅ |
 | N16–N18 | Own message echo ≠ reply (drips stopped on Day 0), photos logged as base64, stopped sequences invisible; re-enroll at a later step | ✅ |
+| E1 | Lead CSV export: filtered list out of LeadDesk (2026-12-07 complaint) | ✅ |
+| R1 | Archived lead comes back: a new message reopens it, Restore button / route / bulk, duplicate add/import says "archived" (2026-12-08 complaint) | ✅ |
+| S1 | Phone search: "098290 12345" / "0091…" found, second numbers on a lead searchable, duplicate-number errors name the lead (2026-12-09 complaint) | ✅ |
+| K1 | Delete a pipeline stage (leads move to a chosen stage, rules using it turned off); duplicate stage names refused (2026-12-10 complaint) | ✅ |
+| PD1 | Deleting a primary number left the lead with no primary; deleting the only number made the next message a new lead (2026-12-11 complaint) | ✅ |
+| NC1 | Lead notes saved from two screens: last save silently wiped the other (WhatsApp panel vs stale lead page); now merged or 409 with a choice (2026-12-14 complaint) | ✅ |
+| U1 | CSV import can update leads already in LeadDesk (fill blanks, add tags, append notes, move stage); unknown stage names reported (2026-12-15 complaint) | ✅ |
+| W1 | Drip days off: weekly off days + holiday dates; drips move to the next working morning, manual/scheduled/AI replies unaffected (2026-12-16 complaint) | ✅ |
+| MO1 / SR1 | Manual outgoing WhatsApp message to a new number no longer creates a lead; per-sequence "Stop sequence when lead replies" (2026-12-17) | ✅ |
+| RF1 | Retrying a failed sequence step left the sequence stopped, so later steps never went (2026-12-17 complaint, diagnostic lab) | ✅ |
+
+## 2026-12-17: Retry on a failed sequence step did not continue the sequence (RF1)
+
+Complaint (diagnostic lab, Indore, ~10,000 leads/patients, small sales team): step 1 of the
+"Report ready / follow-up" sequence failed for some patients (WhatsApp Web could not open the
+chat / number not on WhatsApp). Staff fixed the problem and pressed Retry on the Outbound Queue.
+The failed step went out, but the later reminders never came.
+
+**Bugs found**
+* **RF1a. Retry left the enrollment stopped.** A permanent failure (`routes/extensionOutbound.ts`
+  `/fail`, non-transient) marks the row `failed` and stops the enrollment with `step_failed`.
+  `POST /outbound/:id/retry` (`routes/outbound.ts`) only set the row back to `queued`. When the
+  retried step was acked, the ack only advances an enrollment `WHERE status = 'active'`, so the
+  next step was never queued and the sequence stayed "stopped: a message could not be sent".
+  Reproduced with a throwaway test before the fix.
+* **RF1b. Retry could resend a drip step after the lead replied.** If the lead replied while the
+  step was claimed, the reply stopped the enrollment as `replied`; the later permanent failure
+  left that reason alone, but Retry still put the step back in the queue.
+* **RF1c. Retry ignored a reply that came after the failure.** While stopped, a reply is not
+  recorded on the enrollment, so nothing stopped the retried drip step from going.
+
+**Solution**
+* New `apps/server/src/retrySequence.ts` `planSequenceRetry`, used by `POST /outbound/:id/retry`
+  inside one transaction:
+  * enrollment stopped with `step_failed`: re-queue the step and set the enrollment back to
+    `active` (stopped_at / stop_reason cleared), so the ack queues the next step as usual.
+    Not reactivated when the lead replied after the failure and the sequence (or the desk
+    default) stops on reply, or when the lead was put in another sequence since (the retried
+    step is still sent, but later steps are not queued; `sequenceResumed: false`).
+  * lead archived / do-not-message: 409 `lead_archived` / `do_not_message`, nothing re-queued.
+  * enrollment ended for any other reason (`replied`, `opted_out`, `cancelled`, `expired`, ...):
+    409 `sequence_ended`, nothing re-queued.
+  * response adds `sequenceResumed` (true/false) for sequence rows.
+* Manual, scheduled and AI rows retry exactly as before. `needs_review` sequence rows keep their
+  still-active enrollment (unchanged).
+* Not done: the Queue page does not yet show `sequenceResumed`; bulk retry of all failed steps.
+
+Tests: tests/retryFailedStep.test.ts (9).
+
+## 2026-12-17: manual outgoing messages created leads; stop-on-reply per sequence (MO1, SR1)
+
+Reported by Aditya after setting up and testing: "whatsapp me manually kisi ko bhi message kr raha
+hu new number par to vo new lead me add ho raha h, vo nahi chahiye", and a toggle for whether a
+sequence stops when the lead replies.
+
+**MO1 manual outgoing message to a new number**
+* Before: a message typed by us on WhatsApp (fromMe, or a true_ WhatsApp id) to a number not in
+  LeadDesk fell through to lead creation and made a new lead.
+* Now: POST /extension/inbound answers 200 { stored: false, reason: "outbound_unknown_contact" }
+  and creates no lead, no phone row, no message_log row, no rules / opt-out / AI. Our message to an
+  existing lead is logged as outbound as before (echo check unchanged, never stops a sequence). A
+  message FROM an unknown person still creates the lead. Server-only: the extension already sends
+  fromMe from msg.id.fromMe / the true_ id and the chat jid of the other party, so no rebuild.
+
+**SR1 per-sequence "Stop sequence when lead replies"**
+* Migration 017: sequence.stop_on_reply INTEGER nullable. NULL = follow the desk default
+  (Settings → "Stop the sequence when the customer replies"), 1 = stop, 0 = keep running.
+* Sequence list / get / create / patch return stopOnReply (stored, boolean or null),
+  effectiveStopOnReply and deskStopOnReply. POST/PATCH accept true, false or null;
+  anything else is 400.
+* A normal reply stops only active enrollments whose effective rule is true and cancels only their
+  queued / needs-approval rows. A STOP / opt-out keyword still stops every sequence and cancels all
+  queued messages.
+* Sequences page: checkbox in the create dialog (starts at the desk default; left unchanged it
+  stays NULL and keeps following Settings) and on the selected sequence (saves stopOnReply
+  true/false). Sequences that keep running show a "Continues on reply" badge in the list.
+* Limit: a lead can have only one active enrollment (idx_sequence_enrollment_lead_active), so
+  "one lead in two sequences" cannot happen through the API; the stop logic handles several active
+  enrollments anyway (tested with the index dropped).
+
+Tests: tests/stopOnReply.test.ts.
+
+## 2026-12-16: drips went out on Sunday and on holidays (W1)
+
+Complaint (CA firm, Indore, ~10,000 leads/clients, 3 staff): the GST/TDS reminder sequence sent
+"documents aaj hi bhej dijiye" on Sunday (13 Dec) morning; clients called a closed office and a
+regular client (Rakesh Jain) said it looked like spam. The same would happen on 25 Dec and every
+other holiday. Quiet hours only had a daily HH:MM window.
+
+**Bugs found**
+* **W1a. No weekly off / holidays for drips.** `policy.ts` `quietHoursCover` only checks a daily
+  window; `desk_policy` has no day-of-week or date fields. Enrollment (`routes/sequences.ts`
+  `enrollLeadInSequence`), next step after ack (`routes/extensionOutbound.ts`) and the claim
+  (`queue.ts` `claimNext`) all used it, so a step that fell on Sunday / a holiday went out.
+* **W1b (found while building). Rolling past a long quiet window was O(minutes) with a new
+  `Intl.DateTimeFormat` per minute** (`nextOpenAtOrAfter` minute loop). Fine per message, but
+  re-timing a 10k-row backlog would take minutes; the new `nextDripOpen` jumps straight to the
+  quiet end and caches formatters (1,203 rows re-timed in ~0.4 s in tests; same results as the old
+  loop, checked across a US DST change).
+
+**Solution**
+* Migration 016: `desk_policy.closed_weekdays` ("0" = Sunday … "6") and `closed_dates`
+  (YYYY-MM-DD in the desk timezone). `GET/PUT /desk-policy` `closedWeekdays: number[]`,
+  `closedDates: string[]` (validated; all 7 days off refused; ≤ 100 dates).
+* New `src/dripDays.ts`: `dayOffReason`, `nextDripOpen` (skips days off, then quiet hours, repeats),
+  `dripDayStatus`. Sequence rows only: enrollment and next-step due times use `nextDripOpen`;
+  `claimNext` moves a due drip found on a day off to the next open working minute (kept queued,
+  never expired by this). Manual sends, scheduled messages (time picked by the operator) and AI
+  replies to a customer who wrote in are not held.
+* Saving new days off / quiet hours re-times already-queued future drips (`src/dripRetime.ts`,
+  500-row pages, only moves later); the response has `dripsRetimed`, Settings shows it.
+* `/status` `dripDays` (closedToday, reason, reopensAt, upcoming holidays); dashboard note
+  "Drip messages are paused: Sunday is your weekly off … They start again Mon, 9:30 am".
+* Settings → "Drip Days Off": weekday toggles, holiday date picker / paste list, past holidays hidden.
+
+**Tests:** `tests/dripDaysOff.test.ts` (15: parsing/validation, IST weekday at midnight edges,
+Sunday→Monday 09:30, holiday + Sunday chain, claim on Sunday holds drip but sends manual, next step
+after ack skips 25–27 Dec, re-time on save (manual/scheduled untouched), 1,203-row paging, /status,
+web helpers). `db.test.ts` migration count 15 → 16. Full suite 361 passed + 1 skipped (362);
+libSQL 360 + 2 skipped; typecheck and build pass; fake-WhatsApp e2e (this branch's server +
+extension) 34 PASS, 0 FAIL, 0 findings.
+
+**Known limits:** removing a holiday does not pull already-moved drips earlier (they go the next
+working day); the backlog-days estimate on the dashboard still divides by the daily cap and ignores
+days off; no per-sequence override (a sequence that should run on Sundays too).
+
+## 2026-12-15: re-importing the updated sheet changed nothing (U1)
+
+Complaint (rooftop solar installer, Nagpur, ~10,000 leads): the surveyors' Google Sheet was exported
+with new tags ("3kw", "subsidy"), emails, survey notes and Stage = "Survey Done" for 2,900 leads
+that were already in LeadDesk from the Meta import. The import preview said "2,900 duplicates
+skipped", the Import button stayed disabled (0 new leads), and nothing on the board changed. 412
+rows with "Survey Pending" (a stage the desk calls "Survey Booked") would have gone silently into
+the first stage.
+
+**Bugs found**
+* **U1a. Import could only create leads.** `POST /leads/import` (`routes/bulk.ts`) dropped every
+  row whose phone was already on a lead (`existing` map → `duplicates`), so a refreshed sheet could
+  not add tags, emails, notes or stage changes. The modal (`ImportLeadsModal.tsx`) disabled the
+  button when `wouldCreate === 0`.
+* **U1b. Unknown stage names were silent.** `stageByName.get(...) ?? defaultStageId` put rows with
+  a misspelt / missing stage name into the default stage with no warning.
+
+**Solution**
+* `existing: "update"` (modal: "Phones already in LeadDesk: Skip / Update those leads"). New
+  `src/importUpdate.ts`: fills the name only if it is still a placeholder, email / company /
+  source / campaign only if blank (different values are listed as `kept`, never overwritten), adds
+  tags up to 20, appends row notes once (≤ 10,000 chars), moves the stage only when the row names a
+  known stage. Archived leads are not edited (restore offer stays); merged leads skipped; two
+  numbers of one lead fold into one update. Dry run returns `wouldUpdate`, `unchangedCount`,
+  `keptCount`, `updatedRows` (what changes per row).
+* Stage moves are quiet unless `runStageRules: true` ("Run stage rules for leads the file moves"),
+  which emits `stage_entered` with origin `import`.
+* Unknown stage names: `unknownStageCount`, `unknownStageNames`, `unknownStages` (row list) and an
+  amber warning in the preview; new leads still go to the chosen default stage, existing leads are
+  not moved.
+* Button "Import 300 new, update 2,900" / "Update 2,900 leads"; toast says how many were updated
+  (`web/src/importUpdate.ts`).
+
+**Tests:** `tests/importUpdate.test.ts` (13, incl. a 10,000-row update in one request). Full suite
+346 passed + 1 skipped (347); libSQL 345 + 2 skipped; typecheck and build pass. No send-path change,
+so no fake-WhatsApp run.
+
+## 2026-12-14: lead notes overwritten by a stale screen (NC1)
+
+Complaint (dental clinic, Indore, ~10,000 leads): the receptionist typed "wants Saturday 11am, mother
+also needs cleaning" in the WhatsApp panel. The doctor had the same lead page open on the dashboard
+since morning, added "quoted ₹18,000 aligners" and pressed Save Notes. The receptionist's note was
+gone and the Saturday slot was missed.
+
+**Bugs found**
+* **NC1a. Last notes save silently wins.** The lead page (`LeadDetailView.tsx` `saveNotes`) and the
+  WhatsApp panel (`overlay/panel.ts` notes `commitOn`) both send the whole `notes` text;
+  `updateLead` (`crm.ts`) wrote it with no check, so a screen opened earlier replaced newer notes.
+* **NC1b. The panel had no way to tell the server what it started from**: `background.ts` passed
+  only a fixed list of fields through to `PATCH /extension/crm/leads/:id`.
+* **NC1c. Lead page refresh compared against the new value.** `loadLead` ran
+  `setNotesText(prev => prev === savedNotesRef.current ? …)` and then set `savedNotesRef` to the new
+  server notes; React runs the updater later, so an untouched box kept the old text, showed
+  "Unsaved changes", and the next save put the old text back.
+
+**Solution**
+* `PATCH /leads/:id` and the panel route accept `notesBase` (the notes text the edit started from)
+  and `notesOnConflict` (`reject` default, or `keep_both`). New `src/leadNotes.ts` `mergeNotes`:
+  nobody else changed → save; both sides only appended → their text, then ours; same addition
+  twice → not repeated; real overlap → 409 `notes_conflict` with `details.currentNotes` (the whole
+  save, other fields too, is not applied); `keep_both` → current notes, then ours under
+  "[saved at the same time from another screen]"; merged result > 10,000 chars → 409 `notes_too_long`.
+  The merge reads the row inside the write transaction. Saves without `notesBase` replace as before
+  (API, import, merge).
+* Lead page: keeps the text the edit started from (`web/src/leadNotes.ts`), sends it, shows
+  "both are kept" after a server merge, and on 409 shows their current notes with
+  Keep both / Replace with mine / Discard mine. Typing during an in-flight save is kept.
+* WhatsApp panel: sends `notesBase` = the notes it showed and `keep_both`, so nothing typed there is
+  lost (field list moved to `extension/src/crmFields.ts`).
+* Route failures now pass `details` through (`routes/leads.ts`, `routes/extensionCrm.ts`).
+
+**Tests:** `tests/notesConflict.test.ts` (21). Full suite 333 passed + 1 skipped (334); libSQL 332 + 2 skipped; typecheck and build pass. No send-path change, so no fake-WhatsApp run.
+
+## 2026-12-11: deleting a phone number broke the lead (PD1)
+
+Complaint (wedding planner, Chandigarh): a client had changed her WhatsApp number. The coordinator
+added the new number, then deleted the old primary from the lead page. The new number stayed on the
+lead but was not primary, so the reminder could not be sent ("Lead has no primary phone"). On another
+lead, deleting the only number meant the client's next message opened a fresh lead.
+
+**Bugs found**
+* **PD1a. Deleting the primary number did not promote another.** `DELETE /phones/:phoneId`
+  (`routes/leads.ts`) removed the row even when `is_primary = 1`. Other numbers stayed
+  `is_primary = 0`, and send, schedule and enroll look up `is_primary = 1`.
+* **PD1b. The lead's only number could be deleted.** The next inbound from that WhatsApp number
+  no longer matched (`findLeadIdByContact`) and created a new lead, splitting the history.
+
+**Solution**
+* If the deleted number was primary and others remain, the oldest remaining number that has an
+  E.164 (else the oldest remaining) is made primary, in the same transaction.
+* The last number on a lead is refused with 409 `last_phone`. Add the replacement first, then delete.
+* Still refused when a queued or claimed message points at the number.
+* Success now returns 200 `{ deleted, leadId, promotedPhoneId }` instead of 204.
+* Lead page confirm text explains the promotion and the last-number rule.
+
+**Tests:** `tests/phoneDelete.test.ts` (5). Full suite 312 passed + 1 skipped (313); libSQL 311 + 2 skipped; typecheck and build pass. No send-path change, so no fake-WhatsApp run.
+
+## 2026-12-10: no way to delete a pipeline stage (K1)
+
+Complaint (packers & movers, Gurugram, ~10,000 leads): the sales team had made "Survey Done" twice and
+an old "Waiting" column held ~1,300 stale enquiries. The owner wanted to fold "Waiting" into
+"Quote Sent" and remove the duplicate before the Jan shifting season; there was no Delete anywhere.
+
+**Bugs found**
+* **K1a. Stages could never be deleted.** `routes/leads.ts` had GET/POST/PATCH `/stages` and
+  `PUT /stages/order` only; `StagesView.tsx` had Rename / ↑ / ↓. `lead.stage_id` references
+  `stage(id)`, so even a raw delete would fail while any lead (also archived) was in it.
+* **K1b. Duplicate stage names were accepted.** `POST /stages` / `PATCH /stages/:id` never checked
+  names. Import maps stage *names* to ids (`routes/bulk.ts` `stageByName`: the later stage silently
+  wins) and rule / move pickers show two identical entries.
+
+**Solution (`30156f7`)**
+* `src/stageDelete.ts`: `stageUsage` (active leads, archived leads, rules using the stage as
+  trigger / move-to / "Only if") and `deleteStage` (one transaction): leads move to
+  `moveToStageId` (required when any lead is in it, 409 `stage_has_leads` otherwise), active
+  leads get `stage_changed_at = now`, no `stage_entered` automation events (cleanup, not a sales
+  step: no drip blast), enabled rules using the stage are turned off with
+  `disabled_reason = 'stage_deleted'`, positions compacted to 0..n-1. The last stage is never
+  deleted (409 `last_stage`) so inbound / import keep a first stage.
+* Routes: `GET /stages/:id/usage`, `DELETE /stages/:id` (body `{ moveToStageId }` or `?moveTo=`).
+* `POST/PATCH /stages` return 409 `stage_name_taken` for a name already used (case / spaces ignored).
+* Web: Delete button on Pipeline Stages with a confirm box (lead + archived counts, rules that will
+  be turned off, "Move its leads to" picker), success toast; Automations shows "A stage it uses was
+  deleted" under "Needs attention". Rule validation already refuses re-enabling with a missing stage.
+
+**Not changed:** existing duplicate names in live accounts are left as they are (rename or delete one).
+
+**Tests:** `tests/stageDelete.test.ts` (7: empty delete + compaction, 409 then move of active +
+archived leads, no automation events, rules turned off and refused re-enable, last stage, 404,
+duplicate names, web helpers). Full suite 307 passed + 1 skipped (308); libSQL 306 + 2 skipped;
+typecheck and build pass. No messaging change, so no fake-WhatsApp run.
+
+## 2026-12-09: phone search misses "0"-prefixed and second numbers (S1)
+
+Complaint (tour & travel agency, Udaipur, ~10,000 leads): a Char Dham package customer called back
+from "098290 12345"; his office number was saved on his lead as a second number. The telecaller
+searched both, got "no leads", and "Add lead" answered only "already exists". Customer booked elsewhere.
+
+**Bugs found**
+* **S1a. Leading 0 / 00 broke phone search.** `crm.ts` `filterConditions` searched the typed digits
+  as-is: "09829012345" is not inside the stored "+919829012345" (same for "0091 …").
+* **S1b. Only the primary number was searched.** The board, bulk "select all matching", export
+  and the extension board joined `phone_identity p … AND p.is_primary = 1`; numbers added with
+  `POST /leads/:id/phones` or kept by a merge (N3) could never be found.
+* **S1c. `GET /leads` (paged list) searched the raw text** against `e164` — "98290 12345" with a space
+  found nothing.
+* **S1d. Duplicate-number errors did not say where the number is.** `POST /leads` 409 had no name;
+  `POST /leads/:id/phones` 409 said "already exists" even when the number belonged to another lead
+  (and read a `display_name` column it never selected).
+
+**Fix**
+* `crm.ts`: `phoneSearchDigits` (digits, leading zeros dropped; bare "0"/"00" kept) and
+  `phoneSearchCondition` (`EXISTS` over every `phone_identity` of the lead, indexed by `lead_id`).
+  Used by `filterConditions` (board, counts, bulk, export, extension) and `GET /leads`.
+* `POST /leads` 409 names the lead; `POST /leads/:id/phones` 409 says "This lead already has that
+  number" or names the other lead (merge instead), with `details.leadId`.
+* Tests: `tests/phoneSearch.test.ts` (7). Full suite 300 passed / 1 skipped; libsql 299 / 2 skipped.
+* **P3 must scope:** phone search stays inside `leadScope` (agents must not find others' leads by
+  number); the 409 `leadId` / name should not leak a lead an agent cannot open.
+
+## 2026-12-08: archived lead comes back (R1)
+
+Complaint (fitness studio, Bhopal, ~6,500 leads): ~900 old "Lost" enquiries were archived in
+September. Today one of them wrote "Diwali offer chal raha hai? 3 month ka plan chahiye" — nobody
+saw it and she joined another gym.
+
+**Bugs found**
+* **R1a. A message from an archived lead was hidden.** `routes/inbound.ts` matched the number to the
+  archived lead and stored the message there; the board filters `archived_at IS NULL`
+  (`crm.ts` `filterConditions`) and the AI skipped it (`skipReason = "archived"`). No alert anywhere.
+* **R1b. Archive was one-way.** No route, bulk action or button to un-archive (the lead page just
+  hides the Archive button).
+* **R1c. Re-adding the person was refused without saying why.** `POST /leads` answered 409 "already
+  exists" (no lead id, no hint it was archived); CSV import counted it as a plain duplicate.
+* **R1d. Archiving an archived lead again overwrote its archive date** (single-lead route).
+
+**Fix**
+* New `src/leadRestore.ts`:
+  * `reopenArchivedOnMessage` — runs inside the inbound transaction, after the STOP / opt-in rules.
+    A customer message newer than the archive puts the lead back on the board (same lead, history
+    kept, old stage kept) and into today's call list: follow-up due now, note
+    `Came back after being archived: "<first 120 chars>"` (an earlier follow-up already set is
+    kept). Stays archived: STOP messages, do-not-message leads (opted out / blocked; an opt-in
+    keyword that clears the opt-out does reopen), merged-away duplicates, backfilled messages
+    written before the archive. `leadRow` is re-read so the AI decision no longer says "archived".
+  * `restoreLead` — `POST /leads/:id/restore` (`{ restored, lead }`; 409 `merged` with `mergedInto`
+    for merged duplicates; 404) and bulk action `restore` on `POST /leads/bulk` (with a filter, set
+    `includeArchived: true`).
+* `POST /leads` 409 now returns `details: { leadId, archived }` and, for an archived owner,
+  "This number belongs to an archived lead ("Name"). Restore that lead instead…".
+* `POST /leads/import` preview/result: duplicates carry `archived`, plus `archivedDuplicateCount`
+  and `archivedDuplicateIds`.
+* Single-lead archive only sets `archived_at` when not already archived (R1d).
+* Web: "Restore Lead" button on an archived lead's page; the import preview shows "N of these
+  numbers belong to archived leads" with a **Restore N** button (`src/leadRestore.ts` helpers).
+* Stopped sequences are not restarted by a restore (re-enroll by hand, `startAtStep` exists).
+
+**Tests:** `tests/archivedComeback.test.ts` (9): message reopens + call list + board + no duplicate
+lead; STOP / do-not-message / backfilled keep it archived; follow-up kept vs pulled forward; restore
+route (merged 409, 404, idempotent); 409 details on add; import archived duplicates + bulk restore
+(ids and filter); helper/note text; re-archive keeps the date; web helpers.
+
+**P3 must scope:** restore and the 409 `leadId` must respect the agent's lead scope.
+
+## 2026-12-07: lead CSV export (E1)
+
+Complaint (interior-design studio, Ahmedabad, ~10k leads): the owner could import 10,000 leads
+but could not get any of them out — no export anywhere (`routes/leads.ts`, `routes/bulk.ts` only
+read CSV; `backup.ts` is a server-side SQLite copy, not for the owner). He needed the 1,100
+"Quotation sent" leads from Meta ads for a telecaller agency and had to copy names off the board
+by hand; the board only loads 50 cards per stage, so even a screenshot was partial.
+
+**Fix – `GET /leads/export`** (new `src/leadExport.ts`, route in `routes/leads.ts`):
+* Same filters as the board / bulk "select all matching" (`parseBoardFilter` → `filterConditions`):
+  search, stage, source, campaign, tag, AI/auto/in-sequence/do-not-message, follow-up, archived.
+  Merged-away duplicates are never exported (even with `includeArchived`).
+* Columns: `name, phone, email, company, stage, source, campaign, tags, notes, follow_up_at,
+  follow_up_note, do_not_message, do_not_message_reason, sequence, last_inbound_at,
+  last_outbound_at, created_at, archived`. The first nine use the import header names, so the file
+  imports back into LeadDesk (tested round trip). Tags joined with "; ".
+* Dates as `YYYY-MM-DD HH:mm` in the desk timezone. UTF-8 with BOM so Excel shows Hindi names.
+* Placeholder names ("+91 98…", "WhatsApp contact (hidden number …)") are exported blank;
+  hidden-number contacts have an empty phone and are counted in `X-LeadDesk-Export-Without-Phone`.
+* CSV injection guard: a cell starting with `= + - @` / tab / CR gets a leading `'` (a customer-typed
+  name or note cannot run as a spreadsheet formula); plain phone numbers (`+9198…`) stay as is.
+* Read in keyset pages of 1,000 (no single huge query on Turso); cap 50,000 rows, newest first,
+  `X-LeadDesk-Export-Truncated: true` when capped. 10,000 leads: ~0.75 s, ~640 KB (in-memory SQLite).
+* Headers: `Content-Disposition: attachment; filename="leads-<desk date>.csv"`, `Cache-Control: no-store`,
+  `X-LeadDesk-Export-Rows`. Log line has only the row count.
+* Web (`src/leadExport.ts`, `LeadsView`): "Export CSV" button next to Import CSV; exports the current
+  search + filters (+ the open stage on the stage board); toast with the count, hidden-number note,
+  cap warning.
+
+Tests: `leadExport.test.ts` (quoting, formula guard, desk-time dates, filters, archived/merged,
+placeholder names, running sequence, 2,500 leads across pages, cap, import round trip, 401),
+`leadExportWeb.test.ts`.
+
+Known limits: owner login only until Phase 3 (no per-agent export permission yet); `do_not_message`
+is exported but not read back by import; Excel may show long phone numbers in scientific notation
+(the text in the file is correct; Google Sheets keeps it).
 
 ## 2026-12-06: live message-log fixes (N16–N18)
 

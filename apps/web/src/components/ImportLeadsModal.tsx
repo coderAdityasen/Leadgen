@@ -1,6 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api.js";
 import { errorText, type BoardStage } from "../crmBoard.js";
+import { archivedDuplicatesText, restoreBulkBody, restoredText } from "../leadRestore.js";
+import { canSubmit, existingLines, importBody, importButtonLabel, unknownStageText, type ExistingMode } from "../importUpdate.js";
 
 /** Bulk CSV import (grok/bug-fixing Phase 2): preview with a dry run, then import. */
 interface ImportResult {
@@ -9,11 +11,21 @@ interface ImportResult {
   created: number;
   wouldCreate: number;
   duplicateCount: number;
+  archivedDuplicateCount?: number;
+  archivedDuplicateIds?: string[];
   invalidCount: number;
   duplicates: { row: number; phone: string; existingLeadId: string | null }[];
   invalid: { row: number; reason: string }[];
   unknownColumns: string[];
   newSources?: string[];
+  updated?: number;
+  wouldUpdate?: number;
+  unchangedCount?: number;
+  keptCount?: number;
+  tagsDroppedCount?: number;
+  notesTooLongCount?: number;
+  unknownStageCount?: number;
+  unknownStageNames?: string[];
 }
 
 const MAX_BYTES = 8 * 1024 * 1024;
@@ -27,7 +39,7 @@ export function ImportLeadsModal({
   stages: BoardStage[];
   defaultStageId?: string | null;
   onClose: () => void;
-  onImported: (created: number) => void;
+  onImported: (created: number, updated: number) => void;
 }) {
   const [csv, setCsv] = useState<string | null>(null);
   const [fileName, setFileName] = useState("");
@@ -35,9 +47,13 @@ export function ImportLeadsModal({
   const [preview, setPreview] = useState<ImportResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [restoreMsg, setRestoreMsg] = useState<string | null>(null);
   // Automation rules: imported (often old) leads skip "new lead" rules unless this is ticked.
   const [newLeadRules, setNewLeadRules] = useState<string[]>([]);
   const [runNewLeadRules, setRunNewLeadRules] = useState(false);
+  // U1: phones already in LeadDesk: skip them, or update those leads from the file.
+  const [existingMode, setExistingMode] = useState<ExistingMode>("skip");
+  const [runStageRules, setRunStageRules] = useState(false);
   useEffect(() => {
     apiRequest<{ items: { name: string; enabled: boolean; trigger: { type: string } }[] }>("/api/v1/automation-rules")
       .then((r) => setNewLeadRules(r.items.filter((x) => x.enabled && x.trigger.type === "lead_created").map((x) => x.name)))
@@ -54,6 +70,22 @@ export function ImportLeadsModal({
     return () => document.removeEventListener("keydown", onKey);
   }, []);
 
+  const restoreArchived = async () => {
+    const ids = preview?.archivedDuplicateIds ?? [];
+    if (ids.length === 0) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const r = await apiRequest<{ changed: number }>("/api/v1/leads/bulk", { method: "POST", body: JSON.stringify(restoreBulkBody(ids)) });
+      setRestoreMsg(restoredText(r.changed));
+      setPreview((p) => (p ? { ...p, archivedDuplicateCount: 0, archivedDuplicateIds: [] } : p));
+    } catch (err: unknown) {
+      setError(errorText(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const run = async (dryRun: boolean) => {
     if (!csv) return;
     setBusy(true);
@@ -61,10 +93,12 @@ export function ImportLeadsModal({
     try {
       const res = await apiRequest<ImportResult>("/api/v1/leads/import", {
         method: "POST",
-        body: JSON.stringify({ csv, dryRun, stageId: stageId || undefined, runNewLeadRules: !dryRun && runNewLeadRules && newLeadRules.length > 0 }),
+        body: JSON.stringify(importBody({
+          csv, dryRun, stageId, runNewLeadRules: runNewLeadRules && newLeadRules.length > 0, existing: existingMode, runStageRules,
+        })),
       });
       if (dryRun) setPreview(res);
-      else onImported(res.created);
+      else onImported(res.created, res.updated ?? 0);
     } catch (err) {
       setError(errorText(err, "Import failed."));
     } finally {
@@ -87,7 +121,7 @@ export function ImportLeadsModal({
   useEffect(() => {
     if (csv) void run(true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [csv, stageId]);
+  }, [csv, stageId, existingMode]);
 
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
@@ -98,7 +132,7 @@ export function ImportLeadsModal({
         </div>
         <p className="mt-0 text-sm text-slate-500 dark:text-slate-400">
           Columns: <code>name, phone</code> (required), <code>email, company, notes, stage, source, campaign, tags</code>. Up to 10,000 rows.
-          Numbers without a country code use your desk's country. Phones already in LeadDesk are skipped.
+          Numbers without a country code use your desk's country. Phones already in LeadDesk are skipped, or their leads updated (choose below).
         </p>
         {error && (
           <div role="alert" className="mb-3 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">{error}</div>
@@ -113,6 +147,22 @@ export function ImportLeadsModal({
               ))}
             </select>
           </label>
+          <label className="flex flex-col gap-1.5 text-sm font-semibold text-slate-700 dark:text-slate-300">
+            Phones already in LeadDesk
+            <select value={existingMode} onChange={(e) => setExistingMode(e.target.value as ExistingMode)} aria-label="Phones already in LeadDesk">
+              <option value="skip">Skip those rows</option>
+              <option value="update">Update those leads (fill blanks, add tags, append notes, move stage)</option>
+            </select>
+          </label>
+          {existingMode === "update" && (
+            <label className="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-300">
+              <input type="checkbox" className="mt-0.5" checked={runStageRules} onChange={(e) => setRunStageRules(e.target.checked)} />
+              <span>
+                <span className="font-semibold">Run stage rules for leads the file moves</span>
+                <span className="block text-xs text-slate-500">Off: the stage changes quietly (no sequence or message starts).</span>
+              </span>
+            </label>
+          )}
           {newLeadRules.length > 0 && (
             <label className="flex items-start gap-2 text-sm text-slate-700 dark:text-slate-300">
               <input type="checkbox" className="mt-0.5" checked={runNewLeadRules} onChange={(e) => setRunNewLeadRules(e.target.checked)} />
@@ -129,7 +179,28 @@ export function ImportLeadsModal({
               <p className="m-0 font-semibold">{fileName}: {preview.total} rows</p>
               <ul className="my-2 pl-5">
                 <li>{preview.wouldCreate} new leads will be created</li>
-                <li>{preview.duplicateCount} duplicates skipped (same phone)</li>
+                {existingLines(preview, existingMode).map((line) => (
+                  <li key={line}>{line}</li>
+                ))}
+                {unknownStageText(preview, stages.find((s) => s.id === stageId)?.name ?? "the default stage") && (
+                  <li className="text-amber-700 dark:text-amber-400">
+                    {unknownStageText(preview, stages.find((s) => s.id === stageId)?.name ?? "the default stage")}
+                  </li>
+                )}
+                {archivedDuplicatesText(preview.archivedDuplicateCount) && (
+                  <li>
+                    {archivedDuplicatesText(preview.archivedDuplicateCount)}{" "}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busy || (preview.archivedDuplicateIds ?? []).length === 0}
+                      onClick={() => void restoreArchived()}
+                    >
+                      Restore {preview.archivedDuplicateCount}
+                    </button>
+                  </li>
+                )}
+                {restoreMsg && <li>{restoreMsg}</li>}
                 <li>{preview.invalidCount} rows with problems skipped</li>
                 {(preview.newSources ?? []).length > 0 && <li>New sources will be added: {preview.newSources!.join(", ")}</li>}
                 {preview.unknownColumns.length > 0 && <li>Ignored columns: {preview.unknownColumns.join(", ")}</li>}
@@ -151,10 +222,10 @@ export function ImportLeadsModal({
             <button
               type="button"
               className="btn btn-primary btn-sm"
-              disabled={busy || !preview || preview.wouldCreate === 0}
+              disabled={busy || !canSubmit(preview, existingMode)}
               onClick={() => void run(false)}
             >
-              {busy ? "Working…" : preview ? `Import ${preview.wouldCreate} leads` : "Import"}
+              {busy ? "Working…" : importButtonLabel(preview, existingMode)}
             </button>
           </div>
         </div>

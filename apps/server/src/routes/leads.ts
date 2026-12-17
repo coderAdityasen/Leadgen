@@ -1,12 +1,15 @@
 import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
+import { restoreLead } from "../leadRestore.js";
+import { deleteStage, stageNameTaken, stageUsage } from "../stageDelete.js";
 import { requireOperatorSession } from "../auth.js";
 import { parseAndNormalizePhone } from "../phone.js";
-import { checkContactFields, checkSourceFields, getBoard, listFollowUps, parseBoardFilter, updateLead } from "../crm.js";
+import { checkContactFields, checkSourceFields, getBoard, listFollowUps, parseBoardFilter, phoneSearchCondition, updateLead } from "../crm.js";
 import { parseFollowUpAt, parseFollowUpNote, parseFollowUpScope } from "../followUp.js";
 import { tagsFor } from "../leadSource.js";
 import { invalidTemplateToken } from "../template.js";
 import { mergeLeads } from "../merge.js";
+import { exportFileName, exportLeadsCsv } from "../leadExport.js";
 import { emitAutomationEvent, scheduleDrain, type Origin } from "../automation.js";
 
 function validatePlaceholder(body: string): void {
@@ -106,6 +109,24 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     return reply.code(200).send(board);
   });
 
+  // GET /leads/export?<board filters> — CSV of every lead matching the board's filters (not just
+  // the loaded cards). UTF-8 with BOM; import-compatible headers; dates in the desk timezone.
+  app.get("/leads/export", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const query = (request.query ?? {}) as Record<string, string | undefined>;
+    const out = await exportLeadsCsv(app.db, parseBoardFilter(query));
+    request.log.info({ rows: out.rows, truncated: out.truncated }, "leads exported");
+    return reply
+      .code(200)
+      .header("content-type", "text/csv; charset=utf-8")
+      .header("content-disposition", `attachment; filename="${exportFileName(Date.now(), out.timezone)}"`)
+      .header("cache-control", "no-store")
+      .header("x-leaddesk-export-rows", String(out.rows))
+      .header("x-leaddesk-export-without-phone", String(out.withoutPhone))
+      .header("x-leaddesk-export-truncated", out.truncated ? "true" : "false")
+      .send(out.csv);
+  });
+
   // GET /leads/follow-ups?scope=due|overdue|today|upcoming|set&limit=&cursor=
   // Today's call list: soonest first, overdue on top, with overdue / today / upcoming counts.
   app.get("/leads/follow-ups", async (request, reply) => {
@@ -150,10 +171,13 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       params.push(query.stageId);
     }
 
-    if (query.q) {
-      conditions.push("(l.display_name LIKE ? OR p.e164 LIKE ?)");
-      const term = `%${query.q}%`;
-      params.push(term, term);
+    const q = typeof query.q === "string" ? query.q.trim() : "";
+    if (q) {
+      // Same phone matching as the board (S1): "098290 12345" and second numbers are found.
+      const phone = phoneSearchCondition(q);
+      conditions.push(`(l.display_name LIKE ?${phone ? ` OR ${phone.sql}` : ""})`);
+      params.push(`%${q}%`);
+      if (phone) params.push(...phone.params);
     }
 
     if (query.cursor) {
@@ -253,10 +277,21 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       }
 
       // Phone uniqueness check across leads
-      const existingPhone = await db.prepare("SELECT id FROM phone_identity WHERE e164 = ?").get(normalizedPhone);
+      const existingPhone = await db.prepare(`
+        SELECT p.lead_id, l.display_name, l.archived_at, l.merged_into
+        FROM phone_identity p JOIN lead l ON l.id = p.lead_id WHERE p.e164 = ?
+      `).get(normalizedPhone) as { lead_id: string; display_name: string; archived_at: number | null; merged_into: string | null } | undefined;
       if (existingPhone) {
+        // R1: say which lead has the number, and whether it is archived (restore it instead).
+        const archived = Boolean(existingPhone.archived_at) && !existingPhone.merged_into;
         return reply.code(409).send({
-          error: { code: "conflict", message: "A lead with this phone number already exists.", details: {} },
+          error: {
+            code: "conflict",
+            message: archived
+              ? `This number belongs to an archived lead ("${existingPhone.display_name}"). Restore that lead instead of adding it again.`
+              : `A lead with this phone number already exists ("${existingPhone.display_name}"). Search the number to open it.`,
+            details: { leadId: existingPhone.lead_id, archived },
+          },
         });
       }
     }
@@ -404,7 +439,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     scheduleDrain(db);
     if (!result.ok) {
       return reply.code(result.status).send({
-        error: { code: result.code, message: result.message, details: {} },
+        error: { code: result.code, message: result.message, details: result.details ?? {} },
       });
     }
 
@@ -413,6 +448,31 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(updated.stage_id) as { name: string } | undefined;
 
     return reply.code(200).send(formatLeadDetail(updated, phones, stage?.name, (await tagsFor(db, [updated.id])).get(updated.id) ?? []));
+  });
+
+  // POST /leads/:leadId/restore (R1): put an archived lead back on the board, same stage.
+  // Stopped sequences are not restarted. A merged-away duplicate cannot be restored (409).
+  app.post("/leads/:leadId/restore", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const db = app.db;
+    const { leadId } = request.params as { leadId: string };
+    const result = await restoreLead(db, leadId, Date.now());
+    if (result === "not_found") {
+      return reply.code(404).send({ error: { code: "not_found", message: "Lead not found.", details: {} } });
+    }
+    if (result === "merged") {
+      const row = await db.prepare("SELECT merged_into FROM lead WHERE id = ?").get(leadId) as { merged_into: string };
+      return reply.code(409).send({
+        error: { code: "merged", message: "This lead was merged into another lead; open that one instead.", details: { mergedInto: row.merged_into } },
+      });
+    }
+    const updated = await db.prepare("SELECT * FROM lead WHERE id = ?").get(leadId) as LeadRow;
+    const phones = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ? ORDER BY is_primary DESC, id ASC").all(leadId) as PhoneRow[];
+    const stage = await db.prepare("SELECT name FROM stage WHERE id = ?").get(updated.stage_id) as { name: string } | undefined;
+    return reply.code(200).send({
+      restored: result === "restored",
+      lead: formatLeadDetail(updated, phones, stage?.name, (await tagsFor(db, [updated.id])).get(updated.id) ?? []),
+    });
   });
 
   // POST /leads/:leadId/archive
@@ -430,7 +490,8 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
 
     const now = Date.now();
     await db.transaction(async () => {
-      await db.prepare("UPDATE lead SET archived_at = ?, updated_at = ? WHERE id = ?").run(now, now, leadId);
+      // Archiving twice keeps the first date (it decides which later messages reopen the lead).
+      await db.prepare("UPDATE lead SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL").run(now, now, leadId);
       await db.prepare(`
         UPDATE outbound_queue
         SET status = 'cancelled', last_error = 'archived'
@@ -485,10 +546,15 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     }
 
     // Phone uniqueness check across leads
-    const existingPhone = await db.prepare("SELECT id FROM phone_identity WHERE e164 = ?").get(normalizedPhone);
+    const existingPhone = (await db
+      .prepare("SELECT p.lead_id, l.display_name FROM phone_identity p JOIN lead l ON l.id = p.lead_id WHERE p.e164 = ?")
+      .get(normalizedPhone)) as { lead_id: string; display_name: string } | undefined;
     if (existingPhone) {
+      const message = existingPhone.lead_id === leadId
+        ? "This lead already has that number."
+        : `This number already belongs to another lead ("${existingPhone.display_name}"). Merge the two leads instead.`;
       return reply.code(409).send({
-        error: { code: "conflict", message: "A lead with this phone number already exists.", details: {} },
+        error: { code: "conflict", message, details: { leadId: existingPhone.lead_id } },
       });
     }
 
@@ -577,8 +643,41 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    await db.prepare("DELETE FROM phone_identity WHERE id = ?").run(phoneId);
-    return reply.code(204).send();
+    // Phone delete (2026-12-11): a lead must keep at least one number, otherwise the next
+    // WhatsApp message from that person cannot match and becomes a new lead. Deleting the
+    // primary while other numbers remain promotes one of them, so sends still have a primary.
+    const siblings = await db
+      .prepare("SELECT id, e164, is_primary, created_at FROM phone_identity WHERE lead_id = ? ORDER BY created_at ASC, id ASC")
+      .all(phone.lead_id) as { id: string; e164: string | null; is_primary: number; created_at: number }[];
+
+    if (siblings.length <= 1) {
+      return reply.code(409).send({
+        error: {
+          code: "last_phone",
+          message: "This is the lead's only number. Add the new number first, then delete this one. Deleting the only number would make the customer's next message a new lead.",
+          details: { leadId: phone.lead_id },
+        },
+      });
+    }
+
+    let promotedPhoneId: string | null = null;
+    await db.transaction(async () => {
+      await db.prepare("DELETE FROM phone_identity WHERE id = ?").run(phoneId);
+      if (phone.is_primary) {
+        const remaining = siblings.filter((s) => s.id !== phoneId);
+        const next = remaining.find((s) => s.e164) ?? remaining[0];
+        if (next) {
+          await db.prepare("UPDATE phone_identity SET is_primary = 1 WHERE id = ?").run(next.id);
+          promotedPhoneId = next.id;
+        }
+      }
+    });
+
+    return reply.code(200).send({
+      deleted: true,
+      leadId: phone.lead_id,
+      promotedPhoneId,
+    });
   });
 
   // === STAGES ===
@@ -603,6 +702,12 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const db = app.db;
+    const clash = await stageNameTaken(db, body.name);
+    if (clash) {
+      return reply.code(409).send({
+        error: { code: "stage_name_taken", message: `A stage called “${clash.name}” already exists.`, details: { stageId: clash.id } },
+      });
+    }
     const maxPos = await db.prepare("SELECT MAX(position) as maxPos FROM stage").get() as { maxPos: number | null };
     const nextPos = (maxPos?.maxPos ?? -1) + 1;
     const stageId = generateUlid("stg");
@@ -640,12 +745,48 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    const clash = await stageNameTaken(db, body.name, stageId);
+    if (clash) {
+      return reply.code(409).send({
+        error: { code: "stage_name_taken", message: `A stage called “${clash.name}” already exists.`, details: { stageId: clash.id } },
+      });
+    }
+
     await db.prepare("UPDATE stage SET name = ? WHERE id = ?").run(body.name.trim(), stageId);
     return reply.code(200).send({
       id: stageId,
       name: body.name.trim(),
       position: stage.position,
     });
+  });
+
+  // GET /stages/:stageId/usage: what deleting this stage would touch (leads, archived leads, rules).
+  app.get("/stages/:stageId/usage", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const { stageId } = request.params as { stageId: string };
+    const usage = await stageUsage(app.db, stageId);
+    if (!usage) {
+      return reply.code(404).send({ error: { code: "not_found", message: "Stage not found.", details: {} } });
+    }
+    return reply.code(200).send(usage);
+  });
+
+  // DELETE /stages/:stageId  (body { moveToStageId } or ?moveTo=): leads in it move there first.
+  app.delete("/stages/:stageId", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const { stageId } = request.params as { stageId: string };
+    const body = (request.body ?? {}) as { moveToStageId?: unknown };
+    const query = (request.query ?? {}) as { moveTo?: unknown };
+    const raw = body.moveToStageId !== undefined ? body.moveToStageId : query.moveTo;
+    if (raw !== undefined && raw !== null && typeof raw !== "string") {
+      return reply.code(400).send({ error: { code: "validation", message: "moveToStageId must be a stage id.", details: {} } });
+    }
+    const r = await deleteStage(app.db, stageId, raw as string | null | undefined);
+    if (!r.ok) {
+      return reply.code(r.code).send({ error: { code: r.error, message: r.message, details: r.details ?? {} } });
+    }
+    request.log.info({ stageId, movedLeads: r.movedLeads, rulesDisabled: r.rulesDisabled.length }, "stage deleted");
+    return reply.code(200).send(r);
   });
 
   // PUT /stages/order

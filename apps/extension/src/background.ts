@@ -1,4 +1,5 @@
 import { isLoopbackOrigin, originPattern, parseServerOrigin } from "./serverOrigin.js";
+import { UPDATE_LEAD_FIELDS } from "./crmFields.js";
 import {
   type TabRecord,
   isTabEligible,
@@ -306,16 +307,7 @@ function buildCrmCall(req: CrmRequest): CrmCall | string {
       return {
         method: "PATCH",
         path: `${CRM_BASE}/leads/${id}`,
-        body: pick(patch, [
-          "displayName",
-          "notes",
-          "stageId",
-          "aiEnabled",
-          "automationPaused",
-          "doNotMessage",
-          "email",
-          "company",
-        ]),
+        body: pick(patch, [...UPDATE_LEAD_FIELDS]),
       };
     }
     case "enroll": {

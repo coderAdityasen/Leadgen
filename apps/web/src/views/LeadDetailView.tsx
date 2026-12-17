@@ -2,6 +2,7 @@ import { followUpLabel, fromLocalInput, quickFollowUps, toLocalInput } from "../
 import { useEffect, useRef, useState } from "react";
 import { runText, type RunItem } from "../automationRules.js";
 import { apiRequest } from "../api.js";
+import { afterNotesSave, notesConflictFrom, notesSaveBody, refreshNotes, resolveConflict, type NotesConflict, type NotesEdit } from "../leadNotes.js";
 import { useRouter } from "../router.js";
 import { displayMessageBody, generateUlid } from "@leaddesk/shared";
 
@@ -202,7 +203,17 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   const [timelineMessages, setTimelineMessages] = useState<LeadMessage[]>([]);
   const [notesError, setNotesError] = useState<string | null>(null);
   // Last notes value known to be persisted on the server; used to detect unsaved edits.
+  // Server notes the current edit started from; sent as notesBase so a stale page can't wipe
+  // a note saved meanwhile from WhatsApp or another tab (2026-12-14).
   const savedNotesRef = useRef<string>("");
+  const notesTextRef = useRef<string>("");
+  const [notesConflict, setNotesConflict] = useState<NotesConflict | null>(null);
+  const [notesInfo, setNotesInfo] = useState<string | null>(null);
+  const applyNotesEdit = (edit: NotesEdit) => {
+    savedNotesRef.current = edit.base;
+    notesTextRef.current = edit.text;
+    setNotesText(edit.text);
+  };
 
   // Composer state
   const [quickReplies, setQuickReplies] = useState<QuickReply[]>([]);
@@ -284,8 +295,8 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       ]);
       setLead(leadRes);
       // Keep unsaved note edits when refreshing after phone/enroll actions.
-      setNotesText((prev) => (initial || prev === savedNotesRef.current ? leadRes.notes : prev));
-      savedNotesRef.current = leadRes.notes;
+      // Keep unsaved note edits (and the text they started from) when refreshing after actions.
+      applyNotesEdit(refreshNotes({ text: notesTextRef.current, base: savedNotesRef.current }, leadRes.notes, initial));
       setQuickReplies(qrRes.items);
       setStages(stagesRes.items);
       setSequences(seqRes.items);
@@ -333,25 +344,42 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
     }
   };
 
-  const saveNotes = async () => {
+  const saveNotes = async (override?: NotesEdit) => {
     setSavingNotes(true);
     setNotesSuccess(false);
     setNotesError(null);
-    const toSave = notesText;
+    setNotesInfo(null);
+    const edit = override ?? { text: notesTextRef.current, base: savedNotesRef.current };
+    if (override) applyNotesEdit(override);
     try {
       const updated = await apiRequest<LeadDetail>(`/api/v1/leads/${leadId}`, {
         method: "PATCH",
-        body: JSON.stringify({ notes: toSave }),
+        body: JSON.stringify(notesSaveBody(edit)),
       });
       setLead(updated);
-      savedNotesRef.current = toSave;
+      setNotesConflict(null);
+      const done = afterNotesSave(edit.text, updated.notes);
+      // Typing that happened while the save was in flight stays in the box.
+      if (notesTextRef.current === edit.text) applyNotesEdit(done.edit);
+      else savedNotesRef.current = done.edit.base;
+      setNotesInfo(done.message);
       setNotesSuccess(true);
       setTimeout(() => setNotesSuccess(false), 2500);
     } catch (err: unknown) {
-      setNotesError((err as { message?: string }).message || "Failed to save notes");
+      const conflict = notesConflictFrom(err, edit.text);
+      if (conflict) setNotesConflict(conflict);
+      else setNotesError((err as { message?: string }).message || "Failed to save notes");
     } finally {
       setSavingNotes(false);
     }
+  };
+
+  const chooseNotes = (choice: "keep_both" | "mine" | "theirs") => {
+    if (!notesConflict) return;
+    const next = resolveConflict(notesConflict, choice);
+    setNotesConflict(null);
+    if (next.save) void saveNotes(next.edit);
+    else applyNotesEdit(next.edit);
   };
 
   const handleSendNow = async () => {
@@ -457,7 +485,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   };
 
   const handleDeletePhone = async (phoneId: string) => {
-    if (!confirm("Are you sure you want to delete this phone number?")) return;
+    if (!confirm("Delete this phone number? If it is the primary and the lead has another number, that number becomes primary. The lead's only number cannot be deleted.")) return;
     try {
       await apiRequest(`/api/v1/phones/${phoneId}`, { method: "DELETE" });
       loadLead();
@@ -473,6 +501,15 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       navigate("/leads");
     } catch (err: unknown) {
       alert((err as { message?: string }).message || "Failed to archive lead");
+    }
+  };
+
+  const handleRestore = async () => {
+    try {
+      await apiRequest(`/api/v1/leads/${leadId}/restore`, { method: "POST" });
+      await loadLead();
+    } catch (err: unknown) {
+      alert((err as { message?: string }).message || "Failed to restore lead");
     }
   };
 
@@ -577,6 +614,15 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
             onClick={handleArchive}
           >
             Archive Lead
+          </button>
+        )}
+        {lead.archivedAt && !lead.mergedInto && (
+          <button
+            className="btn btn-primary text-sm px-4 py-2 rounded-lg"
+            onClick={handleRestore}
+            title="Put this lead back on the board in its stage. Stopped sequences are not restarted."
+          >
+            Restore Lead
           </button>
         )}
       </div>
@@ -1003,7 +1049,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                 )}
                 <button
                   className="btn btn-primary text-xs px-4 py-2 font-medium rounded-lg"
-                  onClick={saveNotes}
+                  onClick={() => void saveNotes()}
                   disabled={savingNotes}
                 >
                   {savingNotes ? "Saving..." : "Save Notes"}
@@ -1020,12 +1066,47 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
               </div>
             )}
 
+            {notesInfo && (
+              <div className="p-3 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 text-sky-800 dark:text-sky-300 text-xs" role="status">
+                {notesInfo}
+              </div>
+            )}
+
+            {notesConflict && (
+              <div
+                className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs space-y-2"
+                role="alert"
+              >
+                <div className="font-semibold">
+                  Someone changed these notes (WhatsApp panel or another tab) after you opened this page. Nothing was overwritten.
+                </div>
+                <div>Their notes now:</div>
+                <pre className="whitespace-pre-wrap font-mono bg-white/70 dark:bg-slate-900/60 rounded p-2 max-h-40 overflow-auto">
+                  {notesConflict.theirs || "(empty)"}
+                </pre>
+                <div className="flex flex-wrap gap-2">
+                  <button className="btn btn-primary text-xs px-3 py-1.5 rounded-lg" onClick={() => chooseNotes("keep_both")} disabled={savingNotes}>
+                    Keep both
+                  </button>
+                  <button className="btn text-xs px-3 py-1.5 rounded-lg" onClick={() => chooseNotes("mine")} disabled={savingNotes}>
+                    Replace with mine
+                  </button>
+                  <button className="btn text-xs px-3 py-1.5 rounded-lg" onClick={() => chooseNotes("theirs")} disabled={savingNotes}>
+                    Discard mine, use theirs
+                  </button>
+                </div>
+              </div>
+            )}
+
             <textarea
               rows={6}
               className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-mono transition-colors"
               placeholder="Record business context, budget, timeline, pain points..."
               value={notesText}
-              onChange={(e) => setNotesText(e.target.value)}
+              onChange={(e) => {
+                notesTextRef.current = e.target.value;
+                setNotesText(e.target.value);
+              }}
             />
           </div>
 

@@ -19,6 +19,9 @@ interface SequenceSummary {
   name: string;
   enabled: boolean;
   stepCount: number;
+  /** null = follows the desk default (Settings → Stop the sequence when the customer replies). */
+  stopOnReply?: boolean | null;
+  effectiveStopOnReply?: boolean;
   updatedAt: string;
 }
 
@@ -35,6 +38,9 @@ interface SequenceDetail {
   enabled: boolean;
   /** Hours after the last step before "finished with no reply" rules fire. */
   noReplyWaitHours?: number;
+  stopOnReply?: boolean | null;
+  effectiveStopOnReply?: boolean;
+  deskStopOnReply?: boolean;
   steps: SequenceStep[];
   /** e.g. "Step 5 still has [price list]…" (server checks the saved text). */
   warnings?: string[];
@@ -151,6 +157,14 @@ export function SequencesView() {
   // New sequence modal
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newSeqName, setNewSeqName] = useState("");
+  useEffect(() => {
+    apiRequest<{ stopSequenceOnReply?: boolean }>("/api/v1/desk-policy")
+      .then((p) => setNewSeqDeskDefault(p.stopSequenceOnReply ?? true))
+      .catch(() => setNewSeqDeskDefault(true));
+  }, [showCreateModal]);
+  const [newSeqStopOnReply, setNewSeqStopOnReply] = useState(true);
+  const [stopReplyMsg, setStopReplyMsg] = useState<string | null>(null);
+  const [savingStopReply, setSavingStopReply] = useState(false);
   const [selectedTemplateIndex, setSelectedTemplateIndex] = useState<number | null>(null);
   const [creatingSeq, setCreatingSeq] = useState(false);
 
@@ -202,6 +216,7 @@ export function SequencesView() {
     try {
       const detail = await apiRequest<SequenceDetail>(`/api/v1/sequences/${id}`);
       setSelectedSeq(detail);
+      setStopReplyMsg(null);
       setWaitDraft(String(detail.noReplyWaitHours ?? 48));
       setWaitMsg(null);
       setStepsDraft(detail.steps.map((s, idx) => ({ ...s, position: idx })));
@@ -221,6 +236,9 @@ export function SequencesView() {
     }
   }, [selectedSeqId]);
 
+  // Desk default, read from the list (every item carries the resolved value of a NULL setting).
+  const [newSeqDeskDefault, setNewSeqDeskDefault] = useState(true);
+
   const handleCreateSequence = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSeqName.trim()) return;
@@ -228,7 +246,12 @@ export function SequencesView() {
     try {
       const created = await apiRequest<SequenceDetail>("/api/v1/sequences", {
         method: "POST",
-        body: JSON.stringify({ name: newSeqName.trim() }),
+        // Left as the desk default shows it: keep NULL so the sequence keeps following Settings.
+        body: JSON.stringify(
+          newSeqStopOnReply !== newSeqDeskDefault
+            ? { name: newSeqName.trim(), stopOnReply: newSeqStopOnReply }
+            : { name: newSeqName.trim() }
+        ),
       });
 
       // If user selected a starter template, save its steps immediately
@@ -241,6 +264,7 @@ export function SequencesView() {
       }
 
       setNewSeqName("");
+      setNewSeqStopOnReply(true);
       setSelectedTemplateIndex(null);
       setShowCreateModal(false);
       await loadData();
@@ -477,7 +501,10 @@ export function SequencesView() {
                 Workflows ({filteredSequences.length})
               </h2>
               <button
-                onClick={() => setShowCreateModal(true)}
+                onClick={() => {
+                  setNewSeqStopOnReply(newSeqDeskDefault);
+                  setShowCreateModal(true);
+                }}
                 className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline font-bold transition-colors"
               >
                 + Add Flow
@@ -530,6 +557,14 @@ export function SequencesView() {
                             </span>
                             <span>·</span>
                             <span>{new Date(s.updatedAt).toLocaleDateString()}</span>
+                            {s.effectiveStopOnReply === false && (
+                              <span
+                                className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-900 text-xs font-semibold"
+                                title="This sequence keeps sending its next steps even after the lead replies. A STOP from the lead still ends it."
+                              >
+                                Continues on reply
+                              </span>
+                            )}
                           </div>
                         </div>
 
@@ -631,6 +666,48 @@ export function SequencesView() {
                 </div>
               </div>
 
+              <div className="px-6 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600 dark:text-slate-300">
+                <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="w-4 h-4 rounded"
+                    checked={selectedSeq.effectiveStopOnReply ?? true}
+                    disabled={savingStopReply}
+                    onChange={async (e) => {
+                      const value = e.target.checked;
+                      setSavingStopReply(true);
+                      setStopReplyMsg(null);
+                      try {
+                        const updated = await apiRequest<SequenceDetail>(`/api/v1/sequences/${selectedSeq.id}`, {
+                          method: "PATCH",
+                          body: JSON.stringify({ stopOnReply: value }),
+                        });
+                        setSelectedSeq((prev) =>
+                          prev && prev.id === updated.id
+                            ? { ...prev, stopOnReply: updated.stopOnReply ?? value, effectiveStopOnReply: updated.effectiveStopOnReply ?? value, deskStopOnReply: updated.deskStopOnReply }
+                            : prev
+                        );
+                        setSequences((prev) =>
+                          prev.map((q) => (q.id === updated.id ? { ...q, stopOnReply: updated.stopOnReply ?? value, effectiveStopOnReply: updated.effectiveStopOnReply ?? value } : q))
+                        );
+                        setStopReplyMsg("Saved.");
+                      } catch (err: unknown) {
+                        setStopReplyMsg((err as { message?: string }).message || "Could not save.");
+                      } finally {
+                        setSavingStopReply(false);
+                      }
+                    }}
+                  />
+                  Stop sequence when lead replies
+                </label>
+                <span className="text-slate-500">
+                  {(selectedSeq.effectiveStopOnReply ?? true)
+                    ? "A reply from the lead ends this sequence and cancels its queued messages."
+                    : "This sequence keeps sending its next steps after the lead replies. A STOP from the lead still ends it."}
+                  {selectedSeq.stopOnReply == null && ` Follows the desk default in Settings (${(selectedSeq.deskStopOnReply ?? true) ? "on" : "off"}).`}
+                </span>
+                {stopReplyMsg && <span role="status" className="text-slate-500">{stopReplyMsg}</span>}
+              </div>
               <SequenceRulesStrip
                 seq={selectedSeq}
                 rules={rulesUsing(rules, selectedSeq.id)}
@@ -1181,6 +1258,21 @@ export function SequencesView() {
                   autoFocus
                 />
               </div>
+
+              <label className="flex items-start gap-3 cursor-pointer text-sm">
+                <input
+                  type="checkbox"
+                  checked={newSeqStopOnReply}
+                  onChange={(e) => setNewSeqStopOnReply(e.target.checked)}
+                  className="w-4 h-4 rounded mt-0.5"
+                />
+                <span>
+                  <span className="font-bold block">Stop sequence when lead replies</span>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Turn off to keep sending this sequence's next steps after the lead replies. A STOP from the lead always ends it.
+                  </span>
+                </span>
+              </label>
 
               {/* Starter Templates Picker */}
               <div>

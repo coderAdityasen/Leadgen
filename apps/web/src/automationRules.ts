@@ -70,6 +70,7 @@ export const SKIP_REASON: Record<string, string> = {
 export const DISABLED_REASON: Record<string, string> = {
   sequence_disabled: "Its sequence was turned off.",
   sequence_deleted: "Its sequence was deleted.",
+  stage_deleted: "A stage it uses was deleted. Pick a new stage, then turn it back on.",
 };
 
 export function skipText(code: string | null | undefined): string {
