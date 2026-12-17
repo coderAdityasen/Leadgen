@@ -22,6 +22,40 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | NC1 | Lead notes saved from two screens: last save silently wiped the other (WhatsApp panel vs stale lead page); now merged or 409 with a choice (2026-12-14 complaint) | ✅ |
 | U1 | CSV import can update leads already in LeadDesk (fill blanks, add tags, append notes, move stage); unknown stage names reported (2026-12-15 complaint) | ✅ |
 | W1 | Drip days off: weekly off days + holiday dates; drips move to the next working morning, manual/scheduled/AI replies unaffected (2026-12-16 complaint) | ✅ |
+| MO1 / SR1 | Manual outgoing WhatsApp message to a new number no longer creates a lead; per-sequence "Stop sequence when lead replies" (2026-12-17) | ✅ |
+
+## 2026-12-17: manual outgoing messages created leads; stop-on-reply per sequence (MO1, SR1)
+
+Reported by Aditya after setting up and testing: "whatsapp me manually kisi ko bhi message kr raha
+hu new number par to vo new lead me add ho raha h, vo nahi chahiye", and a toggle for whether a
+sequence stops when the lead replies.
+
+**MO1 manual outgoing message to a new number**
+* Before: a message typed by us on WhatsApp (fromMe, or a true_ WhatsApp id) to a number not in
+  LeadDesk fell through to lead creation and made a new lead.
+* Now: POST /extension/inbound answers 200 { stored: false, reason: "outbound_unknown_contact" }
+  and creates no lead, no phone row, no message_log row, no rules / opt-out / AI. Our message to an
+  existing lead is logged as outbound as before (echo check unchanged, never stops a sequence). A
+  message FROM an unknown person still creates the lead. Server-only: the extension already sends
+  fromMe from msg.id.fromMe / the true_ id and the chat jid of the other party, so no rebuild.
+
+**SR1 per-sequence "Stop sequence when lead replies"**
+* Migration 017: sequence.stop_on_reply INTEGER nullable. NULL = follow the desk default
+  (Settings → "Stop the sequence when the customer replies"), 1 = stop, 0 = keep running.
+* Sequence list / get / create / patch return stopOnReply (stored, boolean or null),
+  effectiveStopOnReply and deskStopOnReply. POST/PATCH accept true, false or null;
+  anything else is 400.
+* A normal reply stops only active enrollments whose effective rule is true and cancels only their
+  queued / needs-approval rows. A STOP / opt-out keyword still stops every sequence and cancels all
+  queued messages.
+* Sequences page: checkbox in the create dialog (starts at the desk default; left unchanged it
+  stays NULL and keeps following Settings) and on the selected sequence (saves stopOnReply
+  true/false). Sequences that keep running show a "Continues on reply" badge in the list.
+* Limit: a lead can have only one active enrollment (idx_sequence_enrollment_lead_active), so
+  "one lead in two sequences" cannot happen through the API; the stop logic handles several active
+  enrollments anyway (tested with the index dropped).
+
+Tests: tests/stopOnReply.test.ts.
 
 ## 2026-12-16: drips went out on Sunday and on holidays (W1)
 

@@ -270,6 +270,17 @@ Full design and as-built notes: `AUTOMATION.md`.
 * Not done: per-sequence "also on days off" switch, holiday calendar import, backlog-days estimate
   that skips days off.
 
+## MO1 manual outgoing messages and SR1 per-sequence stop on reply (done, 2026-12-17)
+
+* Inbound (routes/inbound.ts): after fromMe and the contact lookup, fromMe && !knownLeadId
+  returns stored: false, reason: "outbound_unknown_contact" before lead resolution. Only
+  messages from the other person create leads.
+* sequence.stop_on_reply (migration 017, nullable; schema repair adds it on drifted databases).
+  optOut.ts stopLeadAutomation walks every active enrollment of the lead; on a reply
+  (onlyWhenStopsOnReply) it skips enrollments whose effective rule
+  (stop_on_reply ?? desk_policy.stop_sequence_on_reply ?? 1) is false, and cancels queued rows
+  per stopped enrollment. Opt-out keeps stopping all enrollments and cancelling all queued rows.
+
 ## Test plan
 
 | Layer | How |

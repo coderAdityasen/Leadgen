@@ -120,10 +120,14 @@ export async function applyInboundRules(
       }
     }
 
-    if ((policy.stop_sequence_on_reply ?? 1) && !lead.do_not_message) {
+    // Per sequence: sequence.stop_on_reply NULL follows the desk default. Sequences set to keep
+    // running on reply stay active, and their queued steps stay queued.
+    if (!lead.do_not_message) {
       const stopped = await stopLeadAutomation(db, leadId, "replied", nowMs, {
         cancelAllQueued: false,
         onlyIfStartedBefore: waTimestampMs,
+        onlyWhenStopsOnReply: true,
+        deskStopOnReply: Boolean(policy.stop_sequence_on_reply ?? 1),
       });
       if (stopped) return "replied";
     }
@@ -132,28 +136,40 @@ export async function applyInboundRules(
 }
 
 /**
- * Stop the lead's active enrollment and cancel its unsent rows. With cancelAllQueued, every
- * unsent outbound row of the lead (manual, scheduled, AI drafts) is cancelled too.
- * Returns true when an active enrollment was stopped.
+ * Stop the lead's active enrollment(s) and cancel their unsent rows. With cancelAllQueued, every
+ * unsent outbound row of the lead (manual, scheduled, AI drafts) is cancelled too (opt-out).
+ * With onlyWhenStopsOnReply, only enrollments whose sequence stops on a reply are stopped, and
+ * only the queued rows of those enrollments are cancelled.
+ * Returns true when at least one active enrollment was stopped.
  */
 export async function stopLeadAutomation(
   db: Db,
   leadId: string,
   reason: string,
   nowMs: number,
-  opts: { cancelAllQueued: boolean; onlyIfStartedBefore?: number }
+  opts: {
+    cancelAllQueued: boolean;
+    onlyIfStartedBefore?: number;
+    onlyWhenStopsOnReply?: boolean;
+    deskStopOnReply?: boolean;
+  }
 ): Promise<boolean> {
-  const enrollment = (await db
-    .prepare("SELECT id, started_at FROM sequence_enrollment WHERE lead_id = ? AND status = 'active'")
-    .get(leadId)) as { id: string; started_at: number } | undefined;
+  const enrollments = (await db
+    .prepare(
+      "SELECT e.id, e.started_at, s.stop_on_reply FROM sequence_enrollment e LEFT JOIN sequence s ON s.id = e.sequence_id WHERE e.lead_id = ? AND e.status = 'active'"
+    )
+    .all(leadId)) as { id: string; started_at: number; stop_on_reply: number | null }[];
 
   let stopped = false;
-  if (enrollment && (opts.onlyIfStartedBefore == null || enrollment.started_at < opts.onlyIfStartedBefore)) {
-    await db
+  for (const enrollment of enrollments) {
+    if (opts.onlyIfStartedBefore != null && !(enrollment.started_at < opts.onlyIfStartedBefore)) continue;
+    if (opts.onlyWhenStopsOnReply && !effectiveStopOnReply(enrollment.stop_on_reply, opts.deskStopOnReply ?? true)) continue;
+    const res = await db
       .prepare(
         "UPDATE sequence_enrollment SET status = 'stopped', stopped_at = ?, stop_reason = ? WHERE id = ? AND status = 'active'"
       )
       .run(nowMs, reason, enrollment.id);
+    if ((res as { changes?: number }).changes === 0) continue;
     await db
       .prepare(
         "UPDATE outbound_queue SET status = 'cancelled', last_error = ? WHERE enrollment_id = ? AND status IN ('queued', 'needs_approval')"
@@ -170,4 +186,9 @@ export async function stopLeadAutomation(
       .run(reason, leadId);
   }
   return stopped;
+}
+
+/** Per-sequence setting (NULL = inherit) resolved against the desk default. */
+export function effectiveStopOnReply(sequenceSetting: number | null | undefined, deskDefault: boolean): boolean {
+  return sequenceSetting == null ? deskDefault : Boolean(sequenceSetting);
 }

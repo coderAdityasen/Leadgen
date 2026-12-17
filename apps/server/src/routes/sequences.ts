@@ -4,6 +4,7 @@ import { nextDripOpen } from "../dripDays.js";
 import { enrollmentSummaryText, generateUlid } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
 import { type DeskPolicy } from "../policy.js";
+import { effectiveStopOnReply } from "../optOut.js";
 
 import { invalidTemplateToken, renderTemplate, unfilledPlaceholders, type NameSource } from "../template.js";
 
@@ -11,6 +12,27 @@ import { invalidTemplateToken, renderTemplate, unfilledPlaceholders, type NameSo
 function stepToApi(s: { id: string; position: number; delay_seconds: number; body: string }) {
   return { id: s.id, position: s.position, delaySeconds: s.delay_seconds, body: s.body, placeholders: unfilledPlaceholders(s.body) };
 }
+
+/**
+ * Per-sequence "stop when the lead replies": the stored setting (null = follow the desk
+ * default) and what it resolves to right now.
+ */
+async function deskStopOnReply(db: Db): Promise<boolean> {
+  const p = (await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get()) as DeskPolicy | undefined;
+  return Boolean(p?.stop_sequence_on_reply ?? 1);
+}
+function stopOnReplyFields(stored: unknown, deskDefault: boolean) {
+  const v = stored == null ? null : Boolean(stored);
+  return { stopOnReply: v, effectiveStopOnReply: effectiveStopOnReply(v == null ? null : v ? 1 : 0, deskDefault), deskStopOnReply: deskDefault };
+}
+/** undefined = not sent; otherwise boolean or null; false result means invalid. */
+function parseStopOnReply(v: unknown): { ok: true; value: boolean | null } | { ok: false } {
+  if (v === null || typeof v === "boolean") return { ok: true, value: v };
+  return { ok: false };
+}
+const STOP_ON_REPLY_INVALID = {
+  error: { code: "validation", message: "stopOnReply must be true, false or null (null = use the desk default).", details: {} },
+};
 
 function placeholderWarnings(steps: { position: number; body: string }[]): string[] {
   const out: string[] = [];
@@ -31,6 +53,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     await requireOperatorSession(request, reply);
     const db = app.db;
 
+    const deskDefault = await deskStopOnReply(db);
     const rows = await db.prepare(`
       SELECT
         s.*,
@@ -46,6 +69,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         enabled: Boolean(r.enabled),
         stepCount: r.step_count,
         noReplyWaitHours: r.no_reply_wait_hours ?? 48,
+        ...stopOnReplyFields(r.stop_on_reply, deskDefault),
         updatedAt: new Date(r.updated_at).toISOString(),
       })),
     });
@@ -54,7 +78,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
   // POST /sequences
   app.post("/sequences", async (request, reply) => {
     await requireOperatorSession(request, reply);
-    const body = (request.body ?? {}) as { name?: string; noReplyWaitHours?: unknown };
+    const body = (request.body ?? {}) as { name?: string; noReplyWaitHours?: unknown; stopOnReply?: unknown };
 
     if (!body.name || !body.name.trim()) {
       return reply.code(400).send({
@@ -68,20 +92,28 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    let stopOnReply: boolean | null = null;
+    if (body.stopOnReply !== undefined) {
+      const parsed = parseStopOnReply(body.stopOnReply);
+      if (!parsed.ok) return reply.code(400).send(STOP_ON_REPLY_INVALID);
+      stopOnReply = parsed.value;
+    }
+
     const id = generateUlid("seq");
     const now = Date.now();
     const name = body.name.trim();
 
     await app.db.prepare(`
-      INSERT INTO sequence (id, name, enabled, no_reply_wait_hours, created_at, updated_at)
-      VALUES (?, ?, 1, ?, ?, ?)
-    `).run(id, name, wait, now, now);
+      INSERT INTO sequence (id, name, enabled, no_reply_wait_hours, stop_on_reply, created_at, updated_at)
+      VALUES (?, ?, 1, ?, ?, ?, ?)
+    `).run(id, name, wait, stopOnReply == null ? null : stopOnReply ? 1 : 0, now, now);
 
     return reply.code(201).send({
       id,
       name,
       enabled: true,
       noReplyWaitHours: wait,
+      ...stopOnReplyFields(stopOnReply, await deskStopOnReply(app.db)),
       steps: [],
       createdAt: new Date(now).toISOString(),
       updatedAt: new Date(now).toISOString(),
@@ -112,6 +144,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: seq.name,
       enabled: Boolean(seq.enabled),
       noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
+      ...stopOnReplyFields(seq.stop_on_reply, await deskStopOnReply(db)),
       steps: steps.map(stepToApi),
       warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),
@@ -123,7 +156,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
   app.patch("/sequences/:sequenceId", async (request, reply) => {
     await requireOperatorSession(request, reply);
     const { sequenceId } = request.params as { sequenceId: string };
-    const body = (request.body ?? {}) as { name?: string; enabled?: boolean; noReplyWaitHours?: unknown };
+    const body = (request.body ?? {}) as { name?: string; enabled?: boolean; noReplyWaitHours?: unknown; stopOnReply?: unknown };
     const db = app.db;
 
     const seq = await db.prepare("SELECT * FROM sequence WHERE id = ?").get(sequenceId) as any;
@@ -149,14 +182,20 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     const newName = body.name !== undefined ? body.name.trim().slice(0, 200) : seq.name;
     const newEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : seq.enabled;
     const newWait = body.noReplyWaitHours !== undefined ? (body.noReplyWaitHours as number) : seq.no_reply_wait_hours ?? 48;
+    let newStop: number | null = seq.stop_on_reply ?? null;
+    if (body.stopOnReply !== undefined) {
+      const parsed = parseStopOnReply(body.stopOnReply);
+      if (!parsed.ok) return reply.code(400).send(STOP_ON_REPLY_INVALID);
+      newStop = parsed.value == null ? null : parsed.value ? 1 : 0;
+    }
     const now = Date.now();
 
     await db.transaction(async () => {
       await db.prepare(`
         UPDATE sequence
-        SET name = ?, enabled = ?, no_reply_wait_hours = ?, updated_at = ?
+        SET name = ?, enabled = ?, no_reply_wait_hours = ?, stop_on_reply = ?, updated_at = ?
         WHERE id = ?
-      `).run(newName, newEnabled, newWait, now, sequenceId);
+      `).run(newName, newEnabled, newWait, newStop, now, sequenceId);
       // Rules that start this sequence cannot work while it is off: turn them off and say why.
       if (seq.enabled && !newEnabled) await disableRulesForSequence(db, sequenceId, "sequence_disabled", now);
     });
@@ -168,6 +207,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: newName,
       enabled: Boolean(newEnabled),
       noReplyWaitHours: newWait,
+      ...stopOnReplyFields(newStop, await deskStopOnReply(db)),
       steps: steps.map(stepToApi),
       warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),

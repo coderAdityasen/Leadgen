@@ -307,6 +307,14 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       }
     }
 
+    // Our own manual message to a number that is not in LeadDesk is not an enquiry: do not
+    // create a lead for it, log nothing, trigger nothing. Only a message FROM the person
+    // (fromMe false) creates a new lead. An existing lead keeps the behaviour below.
+    if (fromMe && !knownLeadId) {
+      request.log.info({ waMessageId: body.waMessageId }, "desk.inbound.outbound_unknown_contact");
+      return reply.code(200).send({ stored: false, reason: "outbound_unknown_contact" });
+    }
+
     // Lead resolution: match by lid, then jid, then E.164; create the lead otherwise.
     // Runs in one transaction so a failed phone insert never leaves a phoneless lead.
     const resolved = await db.transaction(async () => {
@@ -405,7 +413,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       `).run(phoneId, newLeadId, e164, contactJid, contactLid, now);
 
       // A WhatsApp message from someone new: "new lead" rules (e.g. Welcome). Our own (fromMe)
-      // message to a new number creates the lead but is not an enquiry.
+      // message to a new number never gets here: it is ignored above (outbound_unknown_contact).
       if (!fromMe) await emitAutomationEvent(db, { type: "lead_created", leadId: newLeadId, origin: "inbound" }, now);
 
       return {
