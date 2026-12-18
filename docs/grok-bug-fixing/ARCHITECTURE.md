@@ -291,6 +291,14 @@ Full design and as-built notes: `AUTOMATION.md`.
 * The ack path is unchanged: it advances any active enrollment, so a reactivated one continues.
 * Not done: Queue page hint when a retry did not resume the sequence; bulk retry.
 
+## PP1 changing a lead's primary number (done, 2026-12-18)
+
+* Queued rows carry a copy of the recipient. `primaryPhone.ts` `retargetPendingToPrimary` moves
+  the lead's waiting rows (queued, needs_approval, failed, needs_review) to the new primary
+  when `POST /leads/:leadId/phones` adds a primary or `PATCH /phones/:phoneId` makes one primary.
+  Claimed rows stay with the sender; finished rows are history. Responses add `queuedRetargeted`.
+* Not done: the lead page does not yet show `queuedRetargeted`.
+
 ## Test plan
 
 | Layer | How |

@@ -24,6 +24,37 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | W1 | Drip days off: weekly off days + holiday dates; drips move to the next working morning, manual/scheduled/AI replies unaffected (2026-12-16 complaint) | ✅ |
 | MO1 / SR1 | Manual outgoing WhatsApp message to a new number no longer creates a lead; per-sequence "Stop sequence when lead replies" (2026-12-17) | ✅ |
 | RF1 | Retrying a failed sequence step left the sequence stopped, so later steps never went (2026-12-17 complaint, diagnostic lab) | ✅ |
+| PP1 | Changing a lead's primary number left queued drip steps / scheduled reminders on the old number (2026-12-18 complaint, real-estate agency Noida) | ✅ |
+
+## 2026-12-18: changing a lead's primary number left waiting messages on the old number (PP1)
+
+Complaint (real-estate agency, Noida, ~10,000 leads): a buyer said "this is my father's number,
+WhatsApp me on my own number". Staff added the new number and pressed "Make Primary". The lead
+page showed the new number as Primary, but the queued drip step and the scheduled site-visit
+reminder still went to the father's number. The old number also could not be deleted (409,
+"Outbound rows still point at this phone").
+
+**Bug found (PP1).** Every queued message copies its recipient onto the outbound row when it is
+queued (phone_id, to_e164, to_jid, needs_resolve). POST /leads/:leadId/phones with primary: true
+and PATCH /phones/:phoneId { primary: true } (routes/leads.ts) only flipped is_primary. Rows
+still waiting kept the old number, and the sender delivers what is on the row. The next step
+queued by the ack does look up the current primary, so only messages already in the queue (drip
+steps waiting days, scheduled reminders, cap/quiet-hours holds) went wrong. Reproduced with a
+throwaway test before the fix.
+
+**Solution**
+* New apps/server/src/primaryPhone.ts retargetPendingToPrimary: moves the lead's rows that are
+  queued, needs_approval, failed or needs_review and point at another phone to the current
+  primary (phone_id, to_e164, to_jid = wa_lid or wa_jid, needs_resolve when there is no id).
+* Called in the same transaction when a number becomes primary: POST /leads/:leadId/phones with
+  primary, and PATCH /phones/:phoneId { primary: true } when that phone was not already primary.
+  Both responses add queuedRetargeted (count of moved rows).
+* Claimed rows are left alone (already with the sender); sent, cancelled and expired rows are
+  history. Other leads are untouched.
+* Side effect: once waiting rows moved, the old number can be deleted (the delete guard only
+  blocks numbers that waiting rows still point at).
+
+Tests: tests/primaryPhoneChange.test.ts (8).
 
 ## 2026-12-17: Retry on a failed sequence step did not continue the sequence (RF1)
 
