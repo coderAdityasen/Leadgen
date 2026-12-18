@@ -1,3 +1,4 @@
+import { retargetPendingToPrimary } from "../primaryPhone.js";
 import type { FastifyPluginAsync } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
 import { restoreLead } from "../leadRestore.js";
@@ -562,6 +563,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     const isPrimary = body.primary ? 1 : 0;
     const now = Date.now();
 
+    let queuedRetargeted = 0;
     await db.transaction(async () => {
       if (isPrimary) {
         await db.prepare("UPDATE phone_identity SET is_primary = 0 WHERE lead_id = ?").run(leadId);
@@ -570,6 +572,8 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
         INSERT INTO phone_identity (id, lead_id, e164, wa_jid, wa_lid, is_primary, created_at)
         VALUES (?, ?, ?, NULL, NULL, ?, ?)
       `).run(phoneId, leadId, normalizedPhone, isPrimary, now);
+      // A new primary number: waiting messages move to it (see primaryPhone.ts).
+      if (isPrimary) queuedRetargeted = await retargetPendingToPrimary(db, leadId);
     });
 
     const phone = await db.prepare("SELECT * FROM phone_identity WHERE id = ?").get(phoneId) as PhoneRow;
@@ -580,6 +584,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       waLid: phone.wa_lid,
       primary: Boolean(phone.is_primary),
       createdAt: new Date(phone.created_at).toISOString(),
+      ...(isPrimary ? { queuedRetargeted } : {}),
     });
   });
 
@@ -597,10 +602,13 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const body = (request.body ?? {}) as { primary?: boolean };
+    let queuedRetargeted = 0;
     if (body.primary === true) {
       await db.transaction(async () => {
         await db.prepare("UPDATE phone_identity SET is_primary = 0 WHERE lead_id = ?").run(phone.lead_id);
         await db.prepare("UPDATE phone_identity SET is_primary = 1 WHERE id = ?").run(phoneId);
+        // Primary number changed: waiting messages move to it (see primaryPhone.ts).
+        if (!phone.is_primary) queuedRetargeted = await retargetPendingToPrimary(db, phone.lead_id);
       });
     }
 
@@ -612,6 +620,7 @@ export const leadsRoutes: FastifyPluginAsync = async (app) => {
       waLid: updated.wa_lid,
       primary: Boolean(updated.is_primary),
       createdAt: new Date(updated.created_at).toISOString(),
+      ...(body.primary === true ? { queuedRetargeted } : {}),
     });
   });
 
