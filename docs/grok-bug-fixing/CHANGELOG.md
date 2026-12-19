@@ -25,6 +25,25 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | MO1 / SR1 | Manual outgoing WhatsApp message to a new number no longer creates a lead; per-sequence "Stop sequence when lead replies" (2026-12-17) | ✅ |
 | RF1 | Retrying a failed sequence step left the sequence stopped, so later steps never went (2026-12-17 complaint, diagnostic lab) | ✅ |
 | PP1 | Changing a lead's primary number left queued drip steps / scheduled reminders on the old number (2026-12-18 complaint, real-estate agency Noida) | ✅ |
+| SD1 | Sequence step delay entered in Hours / Days with a toggle; the seconds input is removed (2026-12-19 request) | ✅ |
+
+## 2026-12-19: sequence step delay in Hours / Days instead of seconds (SD1)
+
+Request: the sequence step delay should be entered in hours or days with a toggle, and the
+seconds option removed.
+
+**Change (web only).** Sequences -> step delay used preset buttons plus a free "sec" number
+input. The seconds input is gone. Next to the presets (Immediate, 1 Hour, 4 Hours, 1/2/3 Days)
+there is now a "Custom" number field and a two-option **Hours | Days** toggle, for new and
+existing steps. 0 is allowed (immediate). Switching the toggle keeps the same delay
+(48 hours <-> 2 days). The API field `delaySeconds` is unchanged: hours x 3600, days x 86400,
+rounded, clamped to the server limit of 30 days.
+
+Loading an existing step: 0 -> 0 Hours; whole days -> Days; anything else -> Hours
+(e.g. an old 30-minute delay shows as 0.5 Hours; saving without editing keeps it exactly).
+Labels read "Send immediately on enroll", "Wait 4 hours", "Wait 1.5 hours", "Wait 2 days".
+
+Helpers: `apps/web/src/sequenceDelay.ts`; tests: `apps/server/tests/sequenceDelayWeb.test.ts` (8).
 
 ## 2026-12-18: changing a lead's primary number left waiting messages on the old number (PP1)
 
