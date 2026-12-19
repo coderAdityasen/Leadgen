@@ -2,6 +2,14 @@ import { useEffect, useState } from "react";
 import { apiRequest } from "../api.js";
 import { generateUlid } from "@leaddesk/shared";
 import { Link } from "../router.js";
+import {
+  delayToInput,
+  formatDelay,
+  inputToDelaySeconds,
+  maxForUnit,
+  switchUnit,
+  type DelayUnit,
+} from "../sequenceDelay.js";
 
 /** The bits of an automation rule this page needs for "Used by rules". */
 interface RuleRef {
@@ -30,6 +38,9 @@ interface SequenceStep {
   position: number;
   delaySeconds: number;
   body: string;
+  /** SD1: editor-only duration text + Hours/Days unit (never sent to the API). */
+  delayValue?: string;
+  delayUnit?: DelayUnit;
 }
 
 interface SequenceDetail {
@@ -92,7 +103,7 @@ async function fetchAllLeads(): Promise<LeadOption[]> {
 }
 
 const DELAY_PRESETS = [
-  { label: "Immediate (0s)", seconds: 0 },
+  { label: "Immediate", seconds: 0 },
   { label: "1 Hour", seconds: 3600 },
   { label: "4 Hours", seconds: 14400 },
   { label: "1 Day (24h)", seconds: 86400 },
@@ -128,12 +139,10 @@ const SEQUENCE_TEMPLATES = [
   },
 ];
 
-function formatDelay(seconds: number): string {
-  if (seconds <= 0) return "Send immediately on enroll";
-  if (seconds < 3600) return `Wait ${Math.round(seconds / 60)} mins`;
-  if (seconds < 86400) return `Wait ${Math.round(seconds / 3600)} hrs`;
-  const days = seconds / 86400;
-  return `Wait ${days === 1 ? "1 day" : `${days.toFixed(days % 1 === 0 ? 0 : 1)} days`}`;
+/** SD1: attach the Hours / Days editor state for a step loaded from the API. */
+function withDelayInput<T extends { delaySeconds: number }>(s: T): T & { delayValue: string; delayUnit: DelayUnit } {
+  const d = delayToInput(s.delaySeconds);
+  return { ...s, delayValue: d.value, delayUnit: d.unit };
 }
 
 export function SequencesView() {
@@ -219,7 +228,7 @@ export function SequencesView() {
       setStopReplyMsg(null);
       setWaitDraft(String(detail.noReplyWaitHours ?? 48));
       setWaitMsg(null);
-      setStepsDraft(detail.steps.map((s, idx) => ({ ...s, position: idx })));
+      setStepsDraft(detail.steps.map((s, idx) => withDelayInput({ ...s, position: idx })));
       setStepsError(null);
       setStepsSuccess(null);
     } catch (err: unknown) {
@@ -327,6 +336,10 @@ export function SequencesView() {
       {
         position: prev.length,
         delaySeconds: defaultDelay,
+        ...(() => {
+          const d = delayToInput(defaultDelay);
+          return { delayValue: d.value, delayUnit: d.unit };
+        })(),
         body: "",
       },
     ]);
@@ -386,7 +399,7 @@ export function SequencesView() {
         }
       );
       setSelectedSeq(updated);
-      setStepsDraft(updated.steps.map((s, idx) => ({ ...s, position: idx })));
+      setStepsDraft(updated.steps.map((s, idx) => withDelayInput({ ...s, position: idx })));
       setSequences((prev) =>
         prev.map((s) => (s.id === selectedSeqId ? { ...s, stepCount: updated.steps.length } : s))
       );
@@ -783,7 +796,7 @@ export function SequencesView() {
                               <button
                                 key={preset.label}
                                 type="button"
-                                onClick={() => handleStepChange(idx, { delaySeconds: preset.seconds })}
+                                onClick={() => handleStepChange(idx, withDelayInput({ delaySeconds: preset.seconds }))}
                                 className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
                                   step.delaySeconds === preset.seconds
                                     ? "bg-emerald-600 text-white shadow-xs"
@@ -793,22 +806,66 @@ export function SequencesView() {
                                 {preset.label}
                               </button>
                             ))}
-                            {/* Custom seconds input */}
-                            <div className="flex items-center gap-1 ml-1.5">
-                              <input
-                                type="number"
-                                min="0"
-                                max="2592000"
-                                value={step.delaySeconds}
-                                onChange={(e) =>
-                                  handleStepChange(idx, {
-                                    delaySeconds: Math.max(0, parseInt(e.target.value, 10) || 0),
-                                  })
-                                }
-                                className="w-20 p-1 border rounded-lg text-xs font-mono text-center outline-none focus:border-emerald-500 bg-white dark:bg-slate-700 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white"
-                              />
-                              <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">sec</span>
-                            </div>
+                            {/* SD1: custom duration in hours or days (no seconds) */}
+                            {(() => {
+                              const fallback = delayToInput(step.delaySeconds);
+                              const unit: DelayUnit = step.delayUnit ?? fallback.unit;
+                              const value = step.delayValue ?? fallback.value;
+                              return (
+                                <div className="flex items-center gap-1.5 ml-1.5">
+                                  <span className="text-xs text-slate-500 dark:text-slate-400">Custom:</span>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max={maxForUnit(unit)}
+                                    step={unit === "days" ? "0.5" : "1"}
+                                    inputMode="decimal"
+                                    aria-label={`Step ${idx + 1} delay in ${unit}`}
+                                    value={value}
+                                    onChange={(e) => {
+                                      const text = e.target.value;
+                                      handleStepChange(idx, {
+                                        delayValue: text,
+                                        delayUnit: unit,
+                                        delaySeconds: inputToDelaySeconds(text, unit),
+                                      });
+                                    }}
+                                    onBlur={() => {
+                                      if (value.trim() === "") handleStepChange(idx, { delayValue: "0", delaySeconds: 0 });
+                                    }}
+                                    className="w-20 p-1 border rounded-lg text-xs font-mono text-center outline-none focus:border-emerald-500 bg-white dark:bg-slate-700 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white"
+                                  />
+                                  <div
+                                    role="group"
+                                    aria-label={`Step ${idx + 1} delay unit`}
+                                    className="inline-flex rounded-lg border border-slate-300 dark:border-slate-600 overflow-hidden"
+                                  >
+                                    {(["hours", "days"] as const).map((u) => (
+                                      <button
+                                        key={u}
+                                        type="button"
+                                        aria-pressed={unit === u}
+                                        onClick={() => {
+                                          const next = switchUnit({ value, unit }, u);
+                                          handleStepChange(idx, {
+                                            delayValue: next.value,
+                                            delayUnit: next.unit,
+                                            delaySeconds: inputToDelaySeconds(next.value, next.unit),
+                                          });
+                                        }}
+                                        className={`px-2.5 py-1 text-xs font-semibold transition-all ${
+                                          unit === u
+                                            ? "bg-emerald-600 text-white"
+                                            : "bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600"
+                                        }`}
+                                      >
+                                        {u === "hours" ? "Hours" : "Days"}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         </div>
                       </div>
