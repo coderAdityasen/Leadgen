@@ -27,6 +27,7 @@ interface SequenceSummary {
   name: string;
   enabled: boolean;
   stepCount: number;
+  activeEnrollments?: number;
   /** null = follows the desk default (Settings → Stop the sequence when the customer replies). */
   stopOnReply?: boolean | null;
   effectiveStopOnReply?: boolean;
@@ -47,6 +48,7 @@ interface SequenceDetail {
   id: string;
   name: string;
   enabled: boolean;
+  activeEnrollments?: number;
   /** Hours after the last step before "finished with no reply" rules fire. */
   noReplyWaitHours?: number;
   stopOnReply?: boolean | null;
@@ -287,19 +289,34 @@ export function SequencesView() {
 
   const handleToggleEnabled = async (seqId: string, currentVal: boolean) => {
     const using = rulesUsing(rules, seqId).filter((r) => r.enabled);
-    if (currentVal && using.length > 0 && !confirm(`Turning this sequence off also turns off ${using.length} automation rule${using.length === 1 ? "" : "s"} that use${using.length === 1 ? "s" : ""} it (${using.map((r) => r.name).join(", ")}). Continue?`)) {
-      return;
+    const seq = sequences.find((s) => s.id === seqId);
+    const activeCount = seq?.activeEnrollments ?? (selectedSeq?.id === seqId ? (selectedSeq.activeEnrollments ?? 0) : 0);
+    if (currentVal && (activeCount > 0 || using.length > 0)) {
+      const parts: string[] = [];
+      if (activeCount > 0) {
+        parts.push(`stop ${activeCount} active enrollment${activeCount === 1 ? "" : "s"} and cancel their waiting messages`);
+      }
+      if (using.length > 0) {
+        parts.push(`turn off ${using.length} automation rule${using.length === 1 ? "" : "s"} that use${using.length === 1 ? "s" : ""} it (${using.map((r) => r.name).join(", ")})`);
+      }
+      if (!confirm(`Turning this sequence off will ${parts.join(" and ")}. Continue?`)) {
+        return;
+      }
     }
     try {
       const updated = await apiRequest<SequenceDetail>(`/api/v1/sequences/${seqId}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled: !currentVal }),
       });
+      const nextActive = updated.activeEnrollments ?? (updated.enabled ? activeCount : 0);
       setSequences((prev) =>
-        prev.map((s) => (s.id === seqId ? { ...s, enabled: updated.enabled } : s))
+        prev.map((s) => (s.id === seqId ? { ...s, enabled: updated.enabled, activeEnrollments: nextActive } : s))
       );
       if (selectedSeq?.id === seqId) {
-        setSelectedSeq((prev) => (prev ? { ...prev, enabled: updated.enabled } : null));
+        setSelectedSeq((prev) => (prev ? { ...prev, enabled: updated.enabled, activeEnrollments: nextActive } : null));
+      }
+      if (!updated.enabled && activeCount > 0) {
+        apiRequest<{ items: Enrollment[] }>("/api/v1/enrollments").then((r) => setEnrollments(r.items)).catch(() => {});
       }
       if (using.length > 0) {
         apiRequest<{ items: RuleRef[] }>("/api/v1/automation-rules").then((r) => setRules(r.items)).catch(() => {});
@@ -564,10 +581,15 @@ export function SequencesView() {
                               <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
                             )}
                           </div>
-                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-2">
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 flex items-center gap-2 flex-wrap">
                             <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 font-mono text-xs">
                               {s.stepCount} {s.stepCount === 1 ? "step" : "steps"}
                             </span>
+                            {(s.activeEnrollments ?? 0) > 0 && (
+                              <span className="px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-semibold">
+                                {s.activeEnrollments} active
+                              </span>
+                            )}
                             <span>·</span>
                             <span>{new Date(s.updatedAt).toLocaleDateString()}</span>
                             {s.effectiveStopOnReply === false && (

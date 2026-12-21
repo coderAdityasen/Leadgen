@@ -5,6 +5,7 @@ import { enrollmentSummaryText, generateUlid } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
 import { type DeskPolicy } from "../policy.js";
 import { effectiveStopOnReply } from "../optOut.js";
+import { stopDisabledSequence } from "../sequenceDisable.js";
 
 import { invalidTemplateToken, renderTemplate, unfilledPlaceholders, type NameSource } from "../template.js";
 
@@ -57,7 +58,8 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     const rows = await db.prepare(`
       SELECT
         s.*,
-        (SELECT COUNT(*) FROM sequence_step WHERE sequence_id = s.id) as step_count
+        (SELECT COUNT(*) FROM sequence_step WHERE sequence_id = s.id) as step_count,
+        (SELECT COUNT(*) FROM sequence_enrollment WHERE sequence_id = s.id AND status = 'active') as active_enrollments
       FROM sequence s
       ORDER BY s.created_at DESC
     `).all() as any[];
@@ -68,6 +70,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         name: r.name,
         enabled: Boolean(r.enabled),
         stepCount: r.step_count,
+        activeEnrollments: Number(r.active_enrollments ?? 0),
         noReplyWaitHours: r.no_reply_wait_hours ?? 48,
         ...stopOnReplyFields(r.stop_on_reply, deskDefault),
         updatedAt: new Date(r.updated_at).toISOString(),
@@ -139,10 +142,15 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       ORDER BY position ASC
     `).all(sequenceId) as any[];
 
+    const activeRow = await db.prepare(`
+      SELECT COUNT(*) as c FROM sequence_enrollment WHERE sequence_id = ? AND status = 'active'
+    `).get(sequenceId) as { c: number } | undefined;
+
     return reply.code(200).send({
       id: seq.id,
       name: seq.name,
       enabled: Boolean(seq.enabled),
+      activeEnrollments: Number(activeRow?.c ?? 0),
       noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
       ...stopOnReplyFields(seq.stop_on_reply, await deskStopOnReply(db)),
       steps: steps.map(stepToApi),
@@ -189,6 +197,8 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       newStop = parsed.value == null ? null : parsed.value ? 1 : 0;
     }
     const now = Date.now();
+    const disabling = Boolean(seq.enabled && !newEnabled);
+    let disabledCounts: { stoppedEnrollments: number; cancelledQueued: number } | null = null;
 
     await db.transaction(async () => {
       await db.prepare(`
@@ -197,15 +207,23 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         WHERE id = ?
       `).run(newName, newEnabled, newWait, newStop, now, sequenceId);
       // Rules that start this sequence cannot work while it is off: turn them off and say why.
-      if (seq.enabled && !newEnabled) await disableRulesForSequence(db, sequenceId, "sequence_disabled", now);
+      if (disabling) {
+        await disableRulesForSequence(db, sequenceId, "sequence_disabled", now);
+        disabledCounts = await stopDisabledSequence(db, sequenceId, now);
+      }
     });
 
     const steps = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? ORDER BY position ASC").all(sequenceId) as any[];
+    const activeRow = await db.prepare(`
+      SELECT COUNT(*) as c FROM sequence_enrollment WHERE sequence_id = ? AND status = 'active'
+    `).get(sequenceId) as { c: number } | undefined;
 
     return reply.code(200).send({
       id: sequenceId,
       name: newName,
       enabled: Boolean(newEnabled),
+      activeEnrollments: Number(activeRow?.c ?? 0),
+      ...(disabledCounts ? disabledCounts : {}),
       noReplyWaitHours: newWait,
       ...stopOnReplyFields(newStop, await deskStopOnReply(db)),
       steps: steps.map(stepToApi),

@@ -34,8 +34,21 @@ export async function planSequenceRetry(
     .get(row.enrollment_id)) as
     | { id: string; lead_id: string; sequence_id: string; status: string; stop_reason: string | null; stopped_at: number | null }
     | undefined;
-  if (!enr || enr.status === "active") {
-    return { ok: true, reactivateEnrollmentId: null, sequenceResumed: enr?.status === "active" };
+  if (!enr) {
+    return { ok: true, reactivateEnrollmentId: null, sequenceResumed: false };
+  }
+  const seq = (await db.prepare("SELECT enabled, stop_on_reply FROM sequence WHERE id = ?").get(enr.sequence_id)) as
+    | { enabled: number; stop_on_reply: number | null }
+    | undefined;
+  if (!seq || !seq.enabled) {
+    return {
+      ok: false,
+      code: "sequence_disabled",
+      message: "This sequence is turned off, so its failed step is not retried.",
+    };
+  }
+  if (enr.status === "active") {
+    return { ok: true, reactivateEnrollmentId: null, sequenceResumed: true };
   }
   if (enr.status !== "stopped" || enr.stop_reason !== "step_failed") {
     return {
@@ -62,13 +75,10 @@ export async function planSequenceRetry(
     .get(enr.lead_id, enr.id)) as { id: string } | undefined;
   if (other) return { ok: true, reactivateEnrollmentId: null, sequenceResumed: false };
 
-  const seq = (await db.prepare("SELECT stop_on_reply FROM sequence WHERE id = ?").get(enr.sequence_id)) as
-    | { stop_on_reply: number | null }
-    | undefined;
   const policy = (await db.prepare("SELECT stop_sequence_on_reply FROM desk_policy WHERE id = 1").get()) as
     | { stop_sequence_on_reply?: number | null }
     | undefined;
-  const stopsOnReply = effectiveStopOnReply(seq?.stop_on_reply, Boolean(policy?.stop_sequence_on_reply ?? 1));
+  const stopsOnReply = effectiveStopOnReply(seq.stop_on_reply, Boolean(policy?.stop_sequence_on_reply ?? 1));
   // While the enrollment was stopped, a reply could not be recorded on it, so look at the lead.
   const repliedAfterFailure =
     lead.last_inbound_at != null && enr.stopped_at != null && lead.last_inbound_at >= enr.stopped_at - REPLY_CLOCK_SKEW_MS;

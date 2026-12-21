@@ -190,56 +190,69 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
           if (currentStep) {
             const nextStep = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? AND position = ?").get(currentStep.sequence_id, currentStep.position + 1) as any;
             if (nextStep) {
-              const lead = await db.prepare("SELECT * FROM lead WHERE id = ?").get(enr.lead_id) as any;
-              if (!lead || lead.archived_at || lead.do_not_message) {
+              // DS1 defense-in-depth: if the sequence was turned off while this step was in flight,
+              // stop the enrollment instead of queueing the next step.
+              const seqEnabled = (await db
+                .prepare("SELECT enabled FROM sequence WHERE id = ?")
+                .get(currentStep.sequence_id)) as { enabled: number } | undefined;
+              if (!seqEnabled || !seqEnabled.enabled) {
                 await db.prepare(`
                   UPDATE sequence_enrollment
-                  SET status = 'stopped', stopped_at = ?, stop_reason = ?
+                  SET status = 'stopped', stopped_at = ?, stop_reason = 'sequence_disabled', no_reply_due_at = NULL
                   WHERE id = ?
-                `).run(now, lead?.do_not_message ? "do_not_message" : "archived", enr.id);
+                `).run(now, enr.id);
               } else {
-                const primaryPhone = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ? AND is_primary = 1").get(enr.lead_id) as any;
-                if (!primaryPhone) {
+                const lead = await db.prepare("SELECT * FROM lead WHERE id = ?").get(enr.lead_id) as any;
+                if (!lead || lead.archived_at || lead.do_not_message) {
                   await db.prepare(`
                     UPDATE sequence_enrollment
-                    SET status = 'stopped', stopped_at = ?, stop_reason = 'step_failed'
+                    SET status = 'stopped', stopped_at = ?, stop_reason = ?
                     WHERE id = ?
-                  `).run(now, enr.id);
+                  `).run(now, lead?.do_not_message ? "do_not_message" : "archived", enr.id);
                 } else {
-                  // Advance current step pointer
-                  await db.prepare("UPDATE sequence_enrollment SET current_step_id = ? WHERE id = ?").run(nextStep.id, enr.id);
+                  const primaryPhone = await db.prepare("SELECT * FROM phone_identity WHERE lead_id = ? AND is_primary = 1").get(enr.lead_id) as any;
+                  if (!primaryPhone) {
+                    await db.prepare(`
+                      UPDATE sequence_enrollment
+                      SET status = 'stopped', stopped_at = ?, stop_reason = 'step_failed'
+                      WHERE id = ?
+                    `).run(now, enr.id);
+                  } else {
+                    // Advance current step pointer
+                    await db.prepare("UPDATE sequence_enrollment SET current_step_id = ? WHERE id = ?").run(nextStep.id, enr.id);
 
-                  const policy = await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as DeskPolicy;
-                  const earliestDueAt = now + (nextStep.delay_seconds * 1000);
-                  // Quiet hours, weekly off days and holidays (W1).
-                  const dueAt = nextDripOpen(earliestDueAt, policy, tz);
+                    const policy = await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as DeskPolicy;
+                    const earliestDueAt = now + (nextStep.delay_seconds * 1000);
+                    // Quiet hours, weekly off days and holidays (W1).
+                    const dueAt = nextDripOpen(earliestDueAt, policy, tz);
 
-                  const concreteBody = renderStepBody(nextStep.body, lead, policy.name_fallback);
-                  const nextOutboundId = generateUlid("out");
-                  const nextToJid = primaryPhone.wa_lid || primaryPhone.wa_jid || null;
-                  const needsResolve = nextToJid ? 0 : 1;
-                  const nextIdempotencyKey = `seq:${enr.id}:${nextStep.id}`;
+                    const concreteBody = renderStepBody(nextStep.body, lead, policy.name_fallback);
+                    const nextOutboundId = generateUlid("out");
+                    const nextToJid = primaryPhone.wa_lid || primaryPhone.wa_jid || null;
+                    const needsResolve = nextToJid ? 0 : 1;
+                    const nextIdempotencyKey = `seq:${enr.id}:${nextStep.id}`;
 
-                  await db.prepare(`
-                    INSERT INTO outbound_queue (
-                      id, lead_id, phone_id, to_e164, to_jid, needs_resolve, body, kind, status,
-                      earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?)
-                  `).run(
-                    nextOutboundId,
-                    enr.lead_id,
-                    primaryPhone.id,
-                    primaryPhone.e164,
-                    nextToJid,
-                    needsResolve,
-                    concreteBody,
-                    earliestDueAt,
-                    dueAt,
-                    enr.id,
-                    nextStep.id,
-                    nextIdempotencyKey,
-                    now
-                  );
+                    await db.prepare(`
+                      INSERT INTO outbound_queue (
+                        id, lead_id, phone_id, to_e164, to_jid, needs_resolve, body, kind, status,
+                        earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at
+                      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?)
+                    `).run(
+                      nextOutboundId,
+                      enr.lead_id,
+                      primaryPhone.id,
+                      primaryPhone.e164,
+                      nextToJid,
+                      needsResolve,
+                      concreteBody,
+                      earliestDueAt,
+                      dueAt,
+                      enr.id,
+                      nextStep.id,
+                      nextIdempotencyKey,
+                      now
+                    );
+                  }
                 }
               }
             } else {

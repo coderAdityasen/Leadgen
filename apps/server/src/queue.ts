@@ -227,6 +227,20 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
         continue;
       }
 
+      // DS1 defense-in-depth: never send a queued drip step belonging to a disabled sequence.
+      if (candidate.kind === "sequence" && candidate.enrollment_id) {
+        const seq = (await db
+          .prepare("SELECT s.enabled FROM sequence_enrollment e JOIN sequence s ON s.id = e.sequence_id WHERE e.id = ?")
+          .get(candidate.enrollment_id)) as { enabled: number } | undefined;
+        if (!seq || !seq.enabled) {
+          await db.prepare("UPDATE outbound_queue SET status = 'cancelled', last_error = 'sequence_disabled' WHERE id = ?").run(
+            candidate.id
+          );
+          await stopEnrollmentForDeadRow(db, candidate, "sequence_disabled", nowMs);
+          continue;
+        }
+      }
+
       if (olderThanCatchup(candidate, nowMs, policy)) {
         await db.prepare("UPDATE outbound_queue SET status = 'expired', last_error = 'catchup_limit_exceeded' WHERE id = ?").run(
           candidate.id
