@@ -26,6 +26,38 @@ Newest first. Status: ✅ done · 🚧 in progress · ⏳ planned.
 | RF1 | Retrying a failed sequence step left the sequence stopped, so later steps never went (2026-12-17 complaint, diagnostic lab) | ✅ |
 | PP1 | Changing a lead's primary number left queued drip steps / scheduled reminders on the old number (2026-12-18 complaint, real-estate agency Noida) | ✅ |
 | SD1 | Sequence step delay entered in Hours / Days with a toggle; the seconds input is removed (2026-12-19 request) | ✅ |
+| DS1 | Disabling a sequence stops active enrollments and cancels waiting messages (2026-12-21) | ✅ |
+
+## 2026-12-21: disabling a sequence stops active enrollments and cancels waiting messages (DS1)
+
+**Bug found (DS1).** Turning a sequence off (`PATCH /api/v1/sequences/:sequenceId` with
+`{ enabled: false }`) only disabled automation rules referencing it (`disableRulesForSequence`)
+and left all active `sequence_enrollment` rows and waiting `outbound_queue` rows untouched.
+In addition, `queue.ts` `claimNext()` never checked `sequence.enabled`, `extensionOutbound.ts`
+ack never checked `sequence.enabled` before queueing the next step, `retrySequence.ts`
+`planSequenceRetry()` never checked `sequence.enabled`, and `SequencesView.tsx` did not warn
+operators that active enrollments would be stopped.
+
+**Solution**
+* New `apps/server/src/sequenceDisable.ts` `stopDisabledSequence(db, sequenceId, now)`: cancels
+  `queued` and `needs_approval` rows for the sequence's enrollments (`last_error = 'sequence_disabled'`),
+  stops active enrollments (`stop_reason = 'sequence_disabled'`, `no_reply_due_at = NULL`), and
+  leaves `claimed`, `sent`, `failed`, `needs_review`, `cancelled`, and `expired` rows alone.
+* `routes/sequences.ts`: `GET /sequences` and `GET /sequences/:sequenceId` return
+  `activeEnrollments`. `PATCH /sequences/:sequenceId` calls `stopDisabledSequence` inside the
+  same transaction when turning a sequence off, always returns `activeEnrollments`, and adds
+  `stoppedEnrollments` and `cancelledQueued` when disabling.
+* Defense-in-depth: `queue.ts` `claimNext()` cancels queued sequence rows of disabled sequences
+  with `sequence_disabled` and stops their enrollment; `routes/extensionOutbound.ts` ack stops an
+  active enrollment with `sequence_disabled` (clearing `no_reply_due_at`) instead of queueing the
+  next step if its sequence is disabled; `retrySequence.ts` `planSequenceRetry()` checks
+  `sequence.enabled` before status checks and refuses retries with 409 `sequence_disabled`.
+* `apps/web/src/views/SequencesView.tsx`: shows an `{activeEnrollments} active` badge in the
+  sequence list, warns about stopping active enrollments and cancelling waiting messages when
+  turning a sequence off (alongside any enabled automation rules), and refreshes local state /
+  enrollments afterward.
+
+Tests: `apps/server/tests/sequenceDisable.test.ts` (7).
 
 ## 2026-12-19: sequence step delay in Hours / Days instead of seconds (SD1)
 

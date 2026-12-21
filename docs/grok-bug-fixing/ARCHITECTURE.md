@@ -299,6 +299,16 @@ Full design and as-built notes: `AUTOMATION.md`.
   Claimed rows stay with the sender; finished rows are history. Responses add `queuedRetargeted`.
 * Not done: the lead page does not yet show `queuedRetargeted`.
 
+## DS1 disabling a sequence (done, 2026-12-21)
+
+* `sequenceDisable.ts` `stopDisabledSequence` cancels waiting (`queued`, `needs_approval`)
+  outbound rows with `last_error = 'sequence_disabled'` and stops active enrollments
+  (`stop_reason = 'sequence_disabled'`, `no_reply_due_at = NULL`) inside the `PATCH /sequences/:id`
+  transaction when turning a sequence off. Claimed and terminal rows stay untouched.
+* Defense-in-depth checks `sequence.enabled` in `queue.ts` `claimNext()`,
+  `routes/extensionOutbound.ts` ack, and `retrySequence.ts` `planSequenceRetry()` (refuses with
+  409 `sequence_disabled`). Sequence list/detail/patch include `activeEnrollments`.
+
 ## Test plan
 
 | Layer | How |
