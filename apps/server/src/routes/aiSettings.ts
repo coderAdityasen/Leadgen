@@ -7,6 +7,9 @@ import {
   decryptApiKey,
   probeAiConnection,
 } from "../ai.js";
+import { creditStatus, getAiProvider } from "../aiCredits.js";
+import { currentAccountId, getAccount } from "../tenancy.js";
+import type { Db } from "../db.js";
 
 // Rate limit: 5 probe calls per hour
 const probeTimestamps: number[] = [];
@@ -46,8 +49,24 @@ export const aiSettingsRoutes: FastifyPluginAsync = async (app) => {
     const db = app.db;
 
     const row = await db.prepare("SELECT * FROM ai_settings WHERE id = 1").get() as AiSettingsRow;
-    return reply.code(200).send(formatAiSettingsResponse(row));
+    return reply.code(200).send({ ...formatAiSettingsResponse(row), ...(await platformInfo(db, row)) });
   });
+
+  /**
+   * Client desks use the AI provider the platform admin set up, paid for with the plan's AI
+   * credits. Only the admin's own (billing-exempt) desk may still set a provider/key of its own.
+   */
+  async function platformInfo(db: Db, row: AiSettingsRow) {
+    const account = await getAccount(app.control, currentAccountId());
+    const provider = await getAiProvider(app.control);
+    const tzRow = (await db.prepare("SELECT timezone FROM operator LIMIT 1").get()) as { timezone?: string } | undefined;
+    return {
+      managedByAdmin: !account?.billing_exempt,
+      usingOwnKey: Boolean(row.api_key_ciphertext),
+      platform: { configured: Boolean(provider.api_key_ciphertext), model: provider.model },
+      credits: await creditStatus(app.control, currentAccountId(), tzRow?.timezone || "UTC"),
+    };
+  }
 
   // PUT /ai-settings
   app.put("/ai-settings", async (request, reply) => {
@@ -63,6 +82,19 @@ export const aiSettingsRoutes: FastifyPluginAsync = async (app) => {
     };
 
     const currentRow = await db.prepare("SELECT * FROM ai_settings WHERE id = 1").get() as AiSettingsRow;
+
+    const deskAccount = await getAccount(app.control, currentAccountId());
+    const settingProvider =
+      body.providerBaseUrl !== undefined || body.model !== undefined || (body.apiKey !== undefined && String(body.apiKey).trim() !== "");
+    if (deskAccount && !deskAccount.billing_exempt && settingProvider) {
+      return reply.code(403).send({
+        error: {
+          code: "managed_by_admin",
+          message: "AI is provided with your plan. The provider and key are managed by your admin.",
+          details: {},
+        },
+      });
+    }
 
     // Validation
     if (body.mode !== undefined) {
@@ -217,7 +249,7 @@ export const aiSettingsRoutes: FastifyPluginAsync = async (app) => {
     );
 
     const updatedRow = await db.prepare("SELECT * FROM ai_settings WHERE id = 1").get() as AiSettingsRow;
-    return reply.code(200).send(formatAiSettingsResponse(updatedRow));
+    return reply.code(200).send({ ...formatAiSettingsResponse(updatedRow), ...(await platformInfo(db, updatedRow)) });
   });
 
   // POST /ai-settings/probe
@@ -290,7 +322,7 @@ export const aiSettingsRoutes: FastifyPluginAsync = async (app) => {
  * Map a provider/SDK error to a fixed, operator-friendly message. Raw provider text can
  * include key fragments or internal details, so it is never forwarded verbatim.
  */
-function describeProviderError(err: any): { code: string; message: string } {
+export function describeProviderError(err: any): { code: string; message: string } {
   if (err?.code === "reasoning_not_reported") {
     return { code: "reasoning_not_reported", message: "Model did not report reasoning tokens." };
   }

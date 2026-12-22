@@ -4,136 +4,211 @@
   <meta charset="utf-8">
   <title>Lead Desk Connector</title>
   <style>
+    :root {
+      --ink: #0f172a;
+      --muted: #64748b;
+      --line: #e2e8f0;
+      --primary: #4f46e5;
+      --primary-hover: #4338ca;
+    }
     body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       margin: 0;
-      padding: 16px;
-      width: 320px;
-      background: #faf9f6;
-      color: #1a1a1a;
+      padding: 14px 16px 12px;
+      width: 330px;
+      background: #f8fafc;
+      color: var(--ink);
       box-sizing: border-box;
     }
-    h2 {
-      margin: 0 0 12px;
-      font-size: 16px;
-      font-weight: 600;
+    .brand {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 14px;
     }
+    .brand-left { display: flex; align-items: center; gap: 9px; min-width: 0; }
+    .brand-name { font-size: 15px; font-weight: 800; letter-spacing: -0.02em; line-height: 1.1; }
+    .brand-sub { font-size: 11px; color: var(--muted); font-weight: 600; }
     .badge {
-      font-size: 11px;
-      padding: 2px 8px;
+      font-size: 10.5px;
+      padding: 3px 8px;
       border-radius: 9999px;
-      font-weight: 600;
+      font-weight: 700;
       text-transform: uppercase;
+      letter-spacing: 0.03em;
+      white-space: nowrap;
     }
     .badge-sender { background: #dcfce7; color: #15803d; }
     .badge-grace { background: #fef9c3; color: #854d0e; }
-    .badge-standby { background: #f3f4f6; color: #4b5563; }
+    .badge-standby { background: #e2e8f0; color: #475569; }
     .badge-unpaired { background: #fee2e2; color: #b91c1c; }
-    .form-group {
-      margin-bottom: 12px;
+    .card {
+      background: #fff;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 12px;
     }
+    .form-group { margin-bottom: 11px; }
     label {
       display: block;
-      font-size: 12px;
-      font-weight: 500;
+      font-size: 11.5px;
+      font-weight: 700;
       margin-bottom: 4px;
-      color: #555;
+      color: #334155;
     }
-    input, select {
+    .hint { font-size: 11px; color: var(--muted); margin-top: 4px; }
+    input {
       width: 100%;
       box-sizing: border-box;
       padding: 8px 10px;
       font-size: 13px;
-      border: 1px solid #d1d5db;
-      border-radius: 6px;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
       background: #fff;
+      color: var(--ink);
     }
-    input:focus, select:focus {
-      outline: none;
-      border-color: #2563eb;
-    }
+    input:focus { outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15); }
+    #pairing-code { letter-spacing: 3px; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; }
     .btn {
       width: 100%;
-      padding: 8px 12px;
+      padding: 9px 12px;
       font-size: 13px;
-      font-weight: 600;
-      border: none;
-      border-radius: 6px;
+      font-weight: 700;
+      border: 1px solid transparent;
+      border-radius: 8px;
       cursor: pointer;
     }
-    .btn-primary { background: #1a1a1a; color: #fff; }
-    .btn-primary:hover { background: #333; }
-    .btn-danger { background: #ef4444; color: #fff; margin-top: 8px; }
-    .btn-danger:hover { background: #dc2626; }
+    .btn[disabled] { opacity: 0.6; cursor: default; }
+    .btn-primary { background: var(--primary); color: #fff; }
+    .btn-primary:hover:not([disabled]) { background: var(--primary-hover); }
+    .btn-ghost { background: #fff; color: #b91c1c; border-color: #fecaca; margin-top: 10px; }
+    .btn-ghost:hover { background: #fef2f2; }
     .error-msg {
-      color: #dc2626;
+      color: #b91c1c;
+      background: #fef2f2;
+      border: 1px solid #fecaca;
+      border-radius: 8px;
       font-size: 12px;
+      padding: 7px 9px;
       margin-top: 6px;
     }
     .info-row {
       display: flex;
       justify-content: space-between;
+      gap: 12px;
       font-size: 12px;
-      padding: 4px 0;
-      border-bottom: 1px solid #f0f0f0;
+      padding: 6px 0;
+      border-bottom: 1px solid #f1f5f9;
     }
-    .info-label { color: #6b7280; }
-    .info-value { font-weight: 500; font-family: monospace; }
+    .info-row:last-child { border-bottom: 0; }
+    .info-label { color: var(--muted); flex-shrink: 0; }
+    .info-value { font-weight: 600; text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .wa {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 10px;
+      font-size: 12px;
+      border: 1px solid var(--line);
+      background: #fff;
+    }
+    .wa-dot { width: 10px; height: 10px; border-radius: 50%; margin-top: 3px; flex-shrink: 0; background: #94a3b8; }
+    .wa-title { font-weight: 800; font-size: 12.5px; }
+    .wa-text { color: var(--muted); margin-top: 2px; line-height: 1.35; }
+    .wa-ready { border-color: #bbf7d0; background: #f0fdf4; }
+    .wa-ready .wa-dot { background: #16a34a; }
+    .wa-logged_out { border-color: #fde68a; background: #fffbeb; }
+    .wa-logged_out .wa-dot { background: #d97706; }
+    .wa-loading .wa-dot { background: #6366f1; }
+    .wa-none { border-color: #fecaca; background: #fef2f2; }
+    .wa-none .wa-dot { background: #dc2626; }
+    .wa a { color: var(--primary); font-weight: 700; text-decoration: none; }
+    .footer {
+      margin-top: 12px;
+      text-align: center;
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+    .footer a { color: var(--primary); font-weight: 700; text-decoration: none; }
   </style>
 </head>
 <body>
-  <h2>
-    Lead Desk
+  <div class="brand">
+    <div class="brand-left">
+      <svg width="32" height="32" viewBox="0 0 48 48" aria-hidden="true">
+        <defs><linearGradient id="g" x1="0" y1="0" x2="48" y2="48" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#6366f1"/><stop offset="1" stop-color="#4338ca"/></linearGradient></defs>
+        <rect width="48" height="48" rx="13" fill="url(#g)"/>
+        <path d="M18 10.5h12a8.5 8.5 0 0 1 8.5 8.5v6a8.5 8.5 0 0 1-8.5 8.5h-8.6l-7.4 5.9v-6.6A8.5 8.5 0 0 1 9.5 25v-6A8.5 8.5 0 0 1 18 10.5z" fill="#fff"/>
+        <path d="M16 27.2l5.4-5.6 3.6 3 6.4-7.1M26.6 17.2h5v5" fill="none" stroke="#f47230" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div>
+        <div class="brand-name">Lead Desk</div>
+        <div class="brand-sub">WhatsApp connector</div>
+      </div>
+    </div>
     <span id="role-badge" class="badge badge-unpaired">Unpaired</span>
-  </h2>
+  </div>
 
   <!-- Unpaired View -->
-  <div id="unpaired-view">
+  <div id="unpaired-view" class="card">
     <div class="form-group">
-      <label for="server-url">Server Address</label>
+      <label for="server-url">Lead Desk address</label>
       <input type="text" id="server-url" list="server-url-options" value="http://127.0.0.1:8787" spellcheck="false" autocomplete="off">
       <datalist id="server-url-options">
         <option value="http://127.0.0.1:8787"></option>
         <option value="https://"></option>
       </datalist>
-      <div style="font-size: 11px; color: #6b7280; margin-top: 4px;">This computer: http://127.0.0.1:8787 &middot; VPS: https://your-domain</div>
+      <div class="hint">The web address you open Lead Desk at, e.g. https://desk.yourcompany.com</div>
     </div>
 
     <div class="form-group">
-      <label for="device-label">Device Label</label>
-      <input type="text" id="device-label" placeholder="e.g. Brave on Desk" value="Chrome Extension">
+      <label for="device-label">Name this computer</label>
+      <input type="text" id="device-label" placeholder="e.g. Reception PC" value="Chrome Extension">
     </div>
 
     <div class="form-group">
-      <label for="pairing-code">Pairing Code (8 characters)</label>
-      <input type="text" id="pairing-code" maxlength="8" placeholder="e.g. K7H2M9QW" style="letter-spacing: 2px; text-transform: uppercase; font-family: monospace;">
+      <label for="pairing-code">Pairing code</label>
+      <input type="text" id="pairing-code" maxlength="8" placeholder="K7H2M9QW" spellcheck="false" autocomplete="off">
+      <div class="hint">In Lead Desk open Connection → Generate pairing code.</div>
     </div>
 
     <div id="pair-error" class="error-msg" style="display: none;"></div>
 
-    <button id="pair-btn" class="btn btn-primary" style="margin-top: 8px;">Pair Extension</button>
+    <button id="pair-btn" class="btn btn-primary" style="margin-top: 4px;">Connect</button>
   </div>
 
   <!-- Paired View -->
   <div id="paired-view" style="display: none;">
-    <div class="info-row">
-      <span class="info-label">Device</span>
-      <span id="paired-label" class="info-value"></span>
-    </div>
-    <div class="info-row">
-      <span class="info-label">Server</span>
-      <span id="paired-server" class="info-value"></span>
-    </div>
-    <div class="info-row">
-      <span class="info-label">WhatsApp Tab</span>
-      <span id="paired-tab" class="info-value"></span>
+    <div id="wa-status" class="wa wa-none" role="status" aria-live="polite">
+      <span class="wa-dot" aria-hidden="true"></span>
+      <div>
+        <div id="wa-title" class="wa-title">WhatsApp Web is not open</div>
+        <div id="wa-text" class="wa-text"></div>
+      </div>
     </div>
 
-    <button id="unpair-btn" class="btn btn-danger">Unpair / Disconnect</button>
+    <div class="card">
+      <div class="info-row">
+        <span class="info-label">This computer</span>
+        <span id="paired-label" class="info-value"></span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">Lead Desk</span>
+        <span id="paired-server" class="info-value"></span>
+      </div>
+      <div class="info-row">
+        <span class="info-label">Sending from</span>
+        <span id="paired-tab" class="info-value"></span>
+      </div>
+    </div>
+
+    <button id="unpair-btn" class="btn btn-ghost">Disconnect this computer</button>
   </div>
+
+  <div class="footer">Built &amp; supported by <a href="https://adsngrow.in" target="_blank" rel="noopener noreferrer">Adsngrow</a></div>
 
   <script src="popup.js"></script>
 </body>

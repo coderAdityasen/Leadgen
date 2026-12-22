@@ -160,9 +160,9 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
         const msgId = generateUlid("msg");
         const ownJid = device.wa_jid || "operator@c.us";
         await db.prepare(`
-          INSERT INTO message_log (id, lead_id, direction, wa_message_id, body, from_jid, to_jid, from_me, wa_timestamp, outbound_id, ai_state, ai_reason, created_at)
-          VALUES (?, ?, 'outbound', ?, ?, ?, ?, 1, ?, ?, NULL, NULL, ?)
-        `).run(msgId, row.lead_id, waMessageId, row.body, ownJid, toJid, now, outboundId, now);
+          INSERT INTO message_log (id, lead_id, direction, wa_message_id, body, from_jid, to_jid, from_me, wa_timestamp, outbound_id, ai_state, ai_reason, created_at, media_id)
+          VALUES (?, ?, 'outbound', ?, ?, ?, ?, 1, ?, ?, NULL, NULL, ?, ?)
+        `).run(msgId, row.lead_id, waMessageId, row.body, ownJid, toJid, now, outboundId, now, row.media_id ?? null);
       }
 
       // Increment daily_counter
@@ -223,8 +223,8 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
                   await db.prepare(`
                     INSERT INTO outbound_queue (
                       id, lead_id, phone_id, to_e164, to_jid, needs_resolve, body, kind, status,
-                      earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?)
+                      earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at, media_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?, ?)
                   `).run(
                     nextOutboundId,
                     enr.lead_id,
@@ -238,7 +238,8 @@ export const extensionOutboundRoutes: FastifyPluginAsync = async (app) => {
                     enr.id,
                     nextStep.id,
                     nextIdempotencyKey,
-                    now
+                    now,
+                    nextStep.media_id ?? null
                   );
                 }
               }

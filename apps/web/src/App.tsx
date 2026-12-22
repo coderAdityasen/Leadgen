@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { AgencyCredit, BrandLockup } from "./components/Brand.js";
 import { Router, useRouter, Link } from "./router.js";
 import { HeaderChip, useConnectionStatus } from "./components/HeaderChip.js";
 import { ServicesModal } from "./components/ServicesModal.js";
@@ -24,6 +25,7 @@ import { AdminPlansView } from "./views/admin/AdminPlansView.js";
 import { AdminOverviewView } from "./views/admin/AdminOverviewView.js";
 import { AdminActivityView } from "./views/admin/AdminActivityView.js";
 import { AdminAccountView } from "./views/admin/AdminAccountView.js";
+import { AdminAiView } from "./views/admin/AdminAiView.js";
 import { AdminLayout } from "./components/AdminLayout.js";
 import { BillingBanner } from "./components/BillingBanner.js";
 import { SessionContext, isPublicPath, useSession } from "./session.js";
@@ -112,29 +114,29 @@ function MainLayout({ children }: { children: React.ReactNode }) {
     <SessionContext.Provider value={session}>
     <div className="shell bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 transition-colors duration-150">
       {/* Mobile Top Header (Visible on < 1024px) */}
-      <header className="lg:hidden flex items-center justify-between px-5 py-3.5 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 z-40 shadow-xs">
-        <div className="flex items-center gap-3">
+      <header className="lg:hidden flex items-center justify-between gap-2 px-3 sm:px-5 py-3 bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 z-40 shadow-xs">
+        <div className="flex min-w-0 items-center gap-2 sm:gap-3">
           <button
             onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-            className="w-10 h-10 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="w-10 h-10 shrink-0 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-center text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             aria-label="Toggle navigation menu"
           >
             {mobileMenuOpen ? "✕" : "☰"}
           </button>
-          <div className="font-extrabold text-lg tracking-tight text-indigo-600 dark:text-indigo-400">
-            Lead Desk
-          </div>
+          <button type="button" onClick={() => navigate("/")} className="flex min-w-0 items-center" aria-label="Go to dashboard">
+            <BrandLockup size={32} />
+          </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             onClick={toggleTheme}
-            className="w-9 h-9 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-center text-sm text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+            className="w-9 h-9 shrink-0 rounded-xl border border-slate-200 dark:border-slate-800 flex items-center justify-center text-sm text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
             aria-label="Toggle dark mode"
           >
             {isDark ? "☀️" : "🌙"}
           </button>
-          <HeaderChip status={connectionStatus} />
+          <HeaderChip status={connectionStatus} compact />
         </div>
       </header>
 
@@ -150,17 +152,14 @@ function MainLayout({ children }: { children: React.ReactNode }) {
       >
         <div className="brand-section">
           <div className="flex items-center justify-between">
-            <div
-              className="brand cursor-pointer group"
+            <button
+              type="button"
+              className="brand min-w-0 cursor-pointer text-left"
               onClick={() => navigate("/")}
+              aria-label="Go to dashboard"
             >
-              <span className="w-8 h-8 rounded-xl bg-indigo-600 text-white flex items-center justify-center text-base font-black shadow-xs group-hover:scale-105 transition-transform">
-                LD
-              </span>
-              <span className="font-extrabold text-xl tracking-tight text-slate-900 dark:text-white">
-                Lead Desk
-              </span>
-            </div>
+              <BrandLockup size={38} />
+            </button>
 
             {/* Dark Mode Toggle (Desktop) */}
             <button
@@ -239,6 +238,8 @@ function MainLayout({ children }: { children: React.ReactNode }) {
 
         </nav>
 
+        <AgencyCredit className="mt-4 mb-3 px-1" />
+
         {operator && (
           <div className="operator-footer">
             <div className="min-w-0 pr-2">
@@ -293,6 +294,7 @@ function RouteSwitch() {
     if (path === "/admin") return <AdminOverviewView />;
     if (path === "/admin/clients") return <AdminClientsView />;
     if (path === "/admin/plans") return <AdminPlansView />;
+    if (path === "/admin/ai") return <AdminAiView />;
     if (path === "/admin/activity") return <AdminActivityView />;
     if (path === "/admin/account") return <AdminAccountView />;
     const clientMatch = path.match(/^\/admin\/clients\/([^/]+)$/);

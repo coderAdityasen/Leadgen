@@ -1,5 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { apiRequest } from "../api.js";
+import { CreditMeter } from "../components/CreditMeter.js";
+import type { CreditStatus } from "../types.js";
 
 interface AiSettings {
   mode: "off" | "approve" | "auto";
@@ -9,6 +11,12 @@ interface AiSettings {
   apiKeyLast4: string | null;
   apiKeySet: boolean;
   maxCompletionTokens: number;
+  /** true for client desks: the AI provider comes with the plan and is set by the admin */
+  managedByAdmin?: boolean;
+  /** this desk still has an API key of its own (from before AI moved to the admin side) */
+  usingOwnKey?: boolean;
+  platform?: { configured: boolean; model: string };
+  credits?: CreditStatus;
 }
 
 const HARD_RAILS = `- Output only the reply text the operator could paste into WhatsApp.
@@ -73,13 +81,15 @@ export function AiSettingsView() {
     setProbeResult(null);
 
     try {
-      const payload: any = {
-        mode,
-        systemInstructions,
-        providerBaseUrl,
-        model,
-        maxCompletionTokens: Number(maxTokens),
-      };
+      const payload: any = managed
+        ? { mode, systemInstructions }
+        : {
+            mode,
+            systemInstructions,
+            providerBaseUrl,
+            model,
+            maxCompletionTokens: Number(maxTokens),
+          };
 
       if (clearKey) {
         payload.apiKey = "";
@@ -127,6 +137,8 @@ export function AiSettingsView() {
     }
   };
 
+  const managed = Boolean(settings?.managedByAdmin);
+
   // The probe always tests the *saved* configuration (key, base URL, model), so
   // testing while edits are pending would give a misleading result.
   const hasUnsavedChanges =
@@ -151,35 +163,65 @@ export function AiSettingsView() {
   return (
     <div className="view-container animate-fade-in space-y-6">
       {/* View Header */}
-      <div className="view-header flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div>
-          <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white m-0">
-            AI Settings &amp; Safety Rails
-          </h1>
-          <p className="text-base text-slate-500 dark:text-slate-400 mt-1">
-            Configure SpaceXSI Grok-4.7 LLM integration, safety guardrails, prompt rules, and approval modes.
+      <div className="view-header flex flex-col md:flex-row md:items-start justify-between gap-4">
+        <div className="min-w-0">
+          <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white m-0">AI Settings</h1>
+          <p className="text-base text-slate-500 dark:text-slate-400 mt-1 mb-0">
+            {managed
+              ? "Choose how AI answers your leads and tell it about your business. The AI itself comes with your plan."
+              : "Choose how AI answers your leads, tell it about your business, and set the AI provider for this desk."}
           </p>
         </div>
-        <div className="flex flex-col items-start md:items-end gap-1">
-          <button
-            type="button"
-            className="btn btn-secondary text-sm px-4.5 py-2.5 rounded-lg"
-            onClick={handleProbe}
-            disabled={probing || hasUnsavedChanges || !settings?.apiKeySet}
-            title={hasUnsavedChanges ? "Save your changes first — the probe tests the saved configuration." : undefined}
-          >
-            {probing ? "Testing Probe..." : "Test Connection (Probe)"}
-          </button>
-          {hasUnsavedChanges && (
-            <span className="text-xs text-amber-600 dark:text-amber-400">
-              Save changes first — the probe tests the saved key &amp; settings.
-            </span>
-          )}
-          {!hasUnsavedChanges && settings && !settings.apiKeySet && (
-            <span className="text-xs text-slate-500 dark:text-slate-400">Save an API key to enable the probe.</span>
-          )}
-        </div>
+        {!managed && (
+          <div className="flex shrink-0 flex-col items-start md:items-end gap-1">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm whitespace-nowrap"
+              onClick={handleProbe}
+              disabled={probing || hasUnsavedChanges || !settings?.apiKeySet}
+              title={hasUnsavedChanges ? "Save your changes first — the test uses the saved settings." : undefined}
+            >
+              {probing ? "Testing…" : "Test connection"}
+            </button>
+            {hasUnsavedChanges && (
+              <span className="text-xs text-amber-600 dark:text-amber-400">Save changes first — the test uses the saved settings.</span>
+            )}
+            {!hasUnsavedChanges && settings && !settings.apiKeySet && (
+              <span className="text-xs text-slate-500 dark:text-slate-400">
+                {settings.platform?.configured ? "Using the platform AI. Add a key here only to use your own." : "Save an API key to test it."}
+              </span>
+            )}
+          </div>
+        )}
       </div>
+
+      {settings?.credits && (
+        <section className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl !p-6 shadow-sm space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">AI in your plan</h2>
+            {managed && (
+              <span className={`badge ${settings.platform?.configured ? "badge-success" : "badge-warning"}`}>
+                {settings.usingOwnKey ? "Using your own key" : settings.platform?.configured ? "AI ready" : "AI not set up yet"}
+              </span>
+            )}
+          </div>
+          <CreditMeter credits={settings.credits} />
+          <p className="m-0 text-xs text-slate-500 dark:text-slate-400">
+            Each reply the AI drafts uses one credit — whether it is sent automatically or waits for your approval. When credits run
+            out, AI stops drafting until the 1st of next month; messages still arrive and you can reply yourself.
+            {managed && !settings.platform?.configured && !settings.usingOwnKey && " Your admin has not connected the AI yet."}
+          </p>
+          {managed && settings.usingOwnKey && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-600 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300">
+              <span>This desk still uses an API key you added earlier (ending {settings.apiKeyLast4}). Replies made with it do not use plan credits.</span>
+              <label className="flex shrink-0 cursor-pointer items-center gap-2 text-xs font-semibold text-rose-600 dark:text-rose-400">
+                <input type="checkbox" checked={clearKey} onChange={(e) => setClearKey(e.target.checked)} className="h-3.5 w-3.5" />
+                Remove it and use the plan's AI (then save)
+              </label>
+            </div>
+          )}
+        </section>
+      )}
 
       {error && (
         <div className="p-4 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 text-rose-700 dark:text-rose-300 text-sm">
@@ -203,11 +245,11 @@ export function AiSettingsView() {
         >
           {probeResult.ok ? (
             <div>
-              <strong>✓ Probe succeeded:</strong> Model responded ({probeResult.model}) in {probeResult.ms}ms with valid safety verification.
+              <strong>✓ Connected:</strong> {probeResult.model} answered in {probeResult.ms} ms.
             </div>
           ) : (
             <div>
-              <strong>✕ Probe failed:</strong> {probeResult.error}
+              <strong>✕ Test failed:</strong> {probeResult.error}
             </div>
           )}
         </div>
@@ -215,9 +257,9 @@ export function AiSettingsView() {
 
       <form onSubmit={handleSave} className="space-y-6">
         {/* AI Operating Mode Card */}
-        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-4">
+        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl !p-6 shadow-sm space-y-4">
           <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">
-            AI Operating Mode
+            How should AI reply?
           </h2>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
             <label
@@ -304,13 +346,13 @@ export function AiSettingsView() {
         </div>
 
         {/* Safety Guardrails Card */}
-        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-4">
+        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl !p-6 shadow-sm space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">
-              Non-Negotiable Safety Rails
+              Safety rules (always on)
             </h2>
             <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300">
-              Enforced Hardcoded
+              Built in
             </span>
           </div>
           <p className="text-sm text-slate-500 dark:text-slate-400">
@@ -322,9 +364,9 @@ export function AiSettingsView() {
         </div>
 
         {/* System Instructions & Custom Persona */}
-        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-4">
+        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl !p-6 shadow-sm space-y-4">
           <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">
-            Custom System Instructions
+            About your business (instructions for the AI)
           </h2>
           <p className="text-sm text-slate-500 dark:text-slate-400">
             Set company persona, FAQs, appointment links, pricing policies, and response style:
@@ -338,10 +380,11 @@ export function AiSettingsView() {
           />
         </div>
 
-        {/* Model Provider Configuration */}
-        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-5">
+        {/* Model provider (only the admin's own desk) */}
+        {!managed && (
+        <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl !p-6 shadow-sm space-y-5">
           <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">
-            SpaceXSI / Grok Provider Settings
+            AI provider for this desk
           </h2>
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -375,7 +418,7 @@ export function AiSettingsView() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
               <label className="text-xs font-bold text-slate-500 dark:text-slate-400 block mb-1.5 uppercase tracking-wider">
-                SpaceXSI API Key (AES-256 Encrypted)
+                API key (stored encrypted)
               </label>
               <input
                 type="password"
@@ -413,6 +456,7 @@ export function AiSettingsView() {
             </div>
           </div>
         </div>
+        )}
 
         <div className="flex justify-end pt-2">
           <button
@@ -420,7 +464,7 @@ export function AiSettingsView() {
             disabled={saving}
             className="btn btn-primary text-sm px-6 py-2.5 font-bold rounded-lg"
           >
-            {saving ? "Saving AI Settings..." : "Save AI Settings"}
+            {saving ? "Saving…" : "Save AI settings"}
           </button>
         </div>
       </form>

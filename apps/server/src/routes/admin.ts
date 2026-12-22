@@ -3,9 +3,7 @@ import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
 import { requireSuperAdmin, type AppUserRow } from "../auth.js";
 import {
-  RazorpayError,
   billingState,
-  createRazorpayPlan,
   formatPayment,
   formatPlan,
   graceDays,
@@ -25,6 +23,9 @@ import {
 } from "../accounts.js";
 import { DEFAULT_ACCOUNT_ID, getAccount, type AccountRow } from "../tenancy.js";
 import { isValidTimezone } from "./session.js";
+import { adminTimezone, getAiProvider, localDay, UNLIMITED, type AiProviderRow } from "../aiCredits.js";
+import { assertAllowedAiHost, decryptApiKey, encryptApiKey, probeAiConnection } from "../ai.js";
+import { describeProviderError } from "./aiSettings.js";
 
 const fail = (reply: FastifyReply, status: number, code: string, message: string) =>
   reply.code(status).send({ error: { code, message, details: {} } });
@@ -43,6 +44,27 @@ function cleanFeatures(value: unknown): string[] | null {
     .slice(0, 20);
 }
 
+function planCredits(value: unknown): number | null {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= UNLIMITED && n <= 1_000_000 ? n : null;
+}
+
+function planPeriod(value: unknown): number | null {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 && n <= 366 ? n : null;
+}
+
+function formatProvider(row: AiProviderRow) {
+  return {
+    providerBaseUrl: row.provider_base_url,
+    model: row.model,
+    apiKeySet: Boolean(row.api_key_ciphertext),
+    apiKeyLast4: row.api_key_last4,
+    maxCompletionTokens: row.max_completion_tokens,
+    updatedAt: new Date(row.updated_at).toISOString(),
+  };
+}
+
 export const adminRoutes: FastifyPluginAsync = async (app) => {
   const control = () => app.control;
 
@@ -58,12 +80,24 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       counts.total++;
       const { state } = billingState(account, now);
       counts[state]++;
-      if (account.plan_id && (state === "active" || state === "grace") && account.rz_subscription_status === "active") {
+      // Monthly revenue: every paying client whose paid time is running (manual monthly payments).
+      if (account.plan_id && !account.billing_exempt && (state === "active" || state === "grace")) {
         const plan = await control().prepare("SELECT price_paise FROM plan WHERE id = ?").get(account.plan_id) as { price_paise: number } | undefined;
         mrrPaise += plan?.price_paise ?? 0;
       }
     }
-    return reply.send({ accounts: counts, mrrPaise, razorpayEnabled: Boolean(razorpayConfig()), graceDays: graceDays() });
+    const month = localDay(now, adminTimezone()).slice(0, 7);
+    const ai = (await control()
+      .prepare("SELECT COALESCE(SUM(replies), 0) AS replies FROM ai_usage WHERE day >= ? AND account_id != ?")
+      .get(`${month}-01`, DEFAULT_ACCOUNT_ID)) as { replies: number };
+    const provider = await getAiProvider(control());
+    return reply.send({
+      accounts: counts,
+      mrrPaise,
+      razorpayEnabled: Boolean(razorpayConfig()),
+      graceDays: graceDays(),
+      ai: { configured: Boolean(provider.api_key_ciphertext), model: provider.model, repliesThisMonth: Number(ai.replies) },
+    });
   });
 
   // GET /admin/accounts?q= — client accounts only (the admin's own desk is not a client)
@@ -244,6 +278,12 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       sets.push("billing_exempt = ?");
       args.push(body["billingExempt"] ? 1 : 0);
     }
+    if (body["aiBonusCredits"] !== undefined) {
+      const bonus = Number(body["aiBonusCredits"]);
+      if (!Number.isInteger(bonus) || bonus < 0 || bonus > 1_000_000) return fail(reply, 400, "validation", "Extra AI credits must be 0 or more.");
+      sets.push("ai_bonus_credits = ?");
+      args.push(bonus);
+    }
     let paidUntil: number | null | undefined;
     if (body["paidUntil"] !== undefined) {
       if (body["paidUntil"] === null) paidUntil = null;
@@ -323,31 +363,20 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     }
     if (features === null) return fail(reply, 400, "validation", "Features must be a list of text lines.");
 
-    let razorpayPlanId = cleanText(body["razorpayPlanId"], 64);
-    if (razorpayPlanId && !/^plan_[A-Za-z0-9]+$/.test(razorpayPlanId)) {
-      return fail(reply, 400, "validation", "Razorpay plan ids look like plan_XXXXXXXX.");
-    }
-    if (!razorpayPlanId && razorpayConfig()) {
-      try {
-        razorpayPlanId = (await createRazorpayPlan({ name, description, amountPaise: pricePaise })).id;
-      } catch (err) {
-        const message = err instanceof RazorpayError ? err.description : "Could not reach Razorpay.";
-        return fail(reply, 502, "payment_provider_error", `Razorpay: ${message}`);
-      }
-    }
-    if (razorpayPlanId && await control().prepare("SELECT 1 FROM plan WHERE razorpay_plan_id = ?").get(razorpayPlanId)) {
-      return fail(reply, 409, "duplicate", "Another plan already uses this Razorpay plan.");
-    }
+    const aiCredits = planCredits(body["aiCredits"] ?? 0);
+    if (aiCredits === null) return fail(reply, 400, "validation", "AI credits must be a whole number (0 = no AI, -1 = unlimited).");
+    const periodDays = planPeriod(body["periodDays"] ?? 30);
+    if (periodDays === null) return fail(reply, 400, "validation", "Days per payment must be 1–366.");
     const now = Date.now();
     const id = generateUlid("pln");
     const position = (await control().prepare("SELECT COALESCE(MAX(position), -1) + 1 AS p FROM plan").get() as { p: number }).p;
     await control()
       .prepare(
-        `INSERT INTO plan (id, name, description, price_paise, currency, features_json, razorpay_plan_id, active, position, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 'INR', ?, ?, 1, ?, ?, ?)`
+        `INSERT INTO plan (id, name, description, price_paise, currency, features_json, ai_credits, period_days, active, position, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'INR', ?, ?, ?, 1, ?, ?, ?)`
       )
-      .run(id, name, description, pricePaise, JSON.stringify(features), razorpayPlanId, position, now, now);
-    await audit(control(), admin.id, null, "plan.create", { id, name, pricePaise, razorpayPlanId });
+      .run(id, name, description, pricePaise, JSON.stringify(features), aiCredits, periodDays, position, now, now);
+    await audit(control(), admin.id, null, "plan.create", { id, name, pricePaise, aiCredits, periodDays });
     const plan = await control().prepare("SELECT * FROM plan WHERE id = ?").get(id) as PlanRow;
     return reply.code(201).send({ plan: formatPlan(plan, true) });
   });
@@ -358,11 +387,29 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     const plan = await control().prepare("SELECT * FROM plan WHERE id = ?").get(id) as PlanRow | undefined;
     if (!plan) return fail(reply, 404, "not_found", "Plan not found.");
     const body = (request.body ?? {}) as Record<string, unknown>;
-    if (body["pricePaise"] !== undefined) {
-      return fail(reply, 400, "validation", "Price cannot change. Create a new plan and deactivate this one.");
-    }
     const sets: string[] = [];
     const args: unknown[] = [];
+    // Payments are one-time orders, so a new price simply applies from the next payment.
+    if (body["pricePaise"] !== undefined) {
+      const pricePaise = Number(body["pricePaise"]);
+      if (!Number.isInteger(pricePaise) || pricePaise < 100 || pricePaise > 100_000_00) {
+        return fail(reply, 400, "validation", "Price must be between ₹1 and ₹1,00,000.");
+      }
+      sets.push("price_paise = ?");
+      args.push(pricePaise);
+    }
+    if (body["aiCredits"] !== undefined) {
+      const aiCredits = planCredits(body["aiCredits"]);
+      if (aiCredits === null) return fail(reply, 400, "validation", "AI credits must be a whole number (0 = no AI, -1 = unlimited).");
+      sets.push("ai_credits = ?");
+      args.push(aiCredits);
+    }
+    if (body["periodDays"] !== undefined) {
+      const periodDays = planPeriod(body["periodDays"]);
+      if (periodDays === null) return fail(reply, 400, "validation", "Days per payment must be 1–366.");
+      sets.push("period_days = ?");
+      args.push(periodDays);
+    }
     if (body["name"] !== undefined) {
       const name = cleanText(body["name"], 80);
       if (!name) return fail(reply, 400, "validation", "Plan name is required.");
@@ -397,5 +444,159 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       .run(...args, Date.now(), id);
     await audit(control(), admin.id, null, "plan.update", { id, ...body });
     return reply.send({ plan: formatPlan(await control().prepare("SELECT * FROM plan WHERE id = ?").get(id) as PlanRow, true) });
+  });
+
+  // ---------- AI: the one provider every client desk uses, and usage per client ----------
+
+  app.get("/admin/ai", async (request, reply) => {
+    await requireSuperAdmin(request, reply);
+    return reply.send({ provider: formatProvider(await getAiProvider(control())) });
+  });
+
+  app.put("/admin/ai", async (request, reply) => {
+    const admin = await requireSuperAdmin(request, reply);
+    const current = await getAiProvider(control());
+    const body = (request.body ?? {}) as Record<string, unknown>;
+    let baseUrl = current.provider_base_url;
+    let model = current.model;
+    let maxTokens = current.max_completion_tokens;
+    let cipher = current.api_key_ciphertext;
+    let nonce = current.api_key_nonce;
+    let last4 = current.api_key_last4;
+
+    if (body["providerBaseUrl"] !== undefined) {
+      if (typeof body["providerBaseUrl"] !== "string") return fail(reply, 400, "validation", "Base URL must be text.");
+      try {
+        assertAllowedAiHost(body["providerBaseUrl"].trim());
+      } catch (err) {
+        return fail(reply, 400, "validation", err instanceof Error ? err.message : "Invalid provider base URL.");
+      }
+      const next = body["providerBaseUrl"].trim();
+      const host = (u: string) => {
+        try {
+          return new URL(u).host;
+        } catch {
+          return u;
+        }
+      };
+      // Never send the stored key to a different host without it being typed again.
+      if (host(next) !== host(baseUrl) && body["apiKey"] === undefined && cipher) {
+        return fail(reply, 400, "validation", "Re-enter the API key when changing the provider host.");
+      }
+      baseUrl = next;
+    }
+    if (body["model"] !== undefined) {
+      const m = cleanText(body["model"], 120);
+      if (!m) return fail(reply, 400, "validation", "Model is required.");
+      model = m;
+    }
+    if (body["maxCompletionTokens"] !== undefined) {
+      const n = Number(body["maxCompletionTokens"]);
+      if (!Number.isInteger(n) || n < 16 || n > 8000) return fail(reply, 400, "validation", "Max reply length must be 16–8000 tokens.");
+      maxTokens = n;
+    }
+    if (body["apiKey"] !== undefined) {
+      if (typeof body["apiKey"] !== "string") return fail(reply, 400, "validation", "API key must be text.");
+      const key = body["apiKey"].trim();
+      if (!key) {
+        cipher = nonce = last4 = null;
+      } else {
+        const enc = encryptApiKey(key);
+        cipher = enc.ciphertext;
+        nonce = enc.nonce;
+        last4 = enc.last4;
+      }
+    }
+    await control()
+      .prepare(
+        `UPDATE ai_provider SET provider_base_url = ?, model = ?, max_completion_tokens = ?, api_key_ciphertext = ?,
+           api_key_nonce = ?, api_key_last4 = ?, updated_at = ? WHERE id = 1`
+      )
+      .run(baseUrl, model, maxTokens, cipher, nonce, last4, Date.now());
+    await audit(control(), admin.id, null, "ai.update", {
+      providerBaseUrl: baseUrl,
+      model,
+      maxCompletionTokens: maxTokens,
+      apiKey: body["apiKey"] === undefined ? "unchanged" : cipher ? "set" : "removed",
+    });
+    return reply.send({ provider: formatProvider(await getAiProvider(control())) });
+  });
+
+  app.post("/admin/ai/probe", async (request, reply) => {
+    await requireSuperAdmin(request, reply);
+    const p = await getAiProvider(control());
+    if (!p.api_key_ciphertext || !p.api_key_nonce) {
+      return reply.code(400).send({ ok: false, error: { code: "no_key", message: "Add an API key first." } });
+    }
+    let apiKey: string;
+    try {
+      apiKey = decryptApiKey(p.api_key_ciphertext, p.api_key_nonce);
+    } catch (err) {
+      return reply.code(409).send({ ok: false, error: { code: "key_undecryptable", message: err instanceof Error ? err.message : "Re-enter the key." } });
+    }
+    try {
+      const result = await probeAiConnection(
+        { providerBaseUrl: p.provider_base_url, model: p.model, maxCompletionTokens: p.max_completion_tokens, systemInstructions: "" },
+        apiKey
+      );
+      return reply.send({ ok: true, model: result.model, ms: result.ms });
+    } catch (err) {
+      return reply.code(502).send({ ok: false, error: describeProviderError(err) });
+    }
+  });
+
+  // GET /admin/ai/usage — AI replies this month per client, and per day for the last 30 days
+  app.get("/admin/ai/usage", async (request, reply) => {
+    await requireSuperAdmin(request, reply);
+    const tz = adminTimezone();
+    const now = Date.now();
+    const today = localDay(now, tz);
+    const month = today.slice(0, 7);
+    const from = localDay(now - 29 * DAY_MS, tz);
+    const perClient = (await control()
+      .prepare(
+        `SELECT a.id, a.name, a.billing_exempt, a.ai_bonus_credits, p.name AS plan_name, p.ai_credits,
+                COALESCE(SUM(CASE WHEN u.day >= ? THEN u.replies END), 0) AS replies,
+                COALESCE(SUM(CASE WHEN u.day >= ? THEN u.platform_replies END), 0) AS used
+         FROM account a LEFT JOIN plan p ON p.id = a.plan_id LEFT JOIN ai_usage u ON u.account_id = a.id
+         WHERE a.id != ?
+         GROUP BY a.id ORDER BY replies DESC, a.name`
+      )
+      .all(`${month}-01`, `${month}-01`, DEFAULT_ACCOUNT_ID)) as Array<{
+      id: string;
+      name: string;
+      billing_exempt: number;
+      ai_bonus_credits: number;
+      plan_name: string | null;
+      ai_credits: number | null;
+      replies: number;
+      used: number;
+    }>;
+    const daily = (await control()
+      .prepare("SELECT day, SUM(replies) AS replies FROM ai_usage WHERE day >= ? AND account_id != ? GROUP BY day")
+      .all(from, DEFAULT_ACCOUNT_ID)) as Array<{ day: string; replies: number }>;
+    const byDay = new Map(daily.map((d) => [d.day, Number(d.replies)]));
+    const days: Array<{ date: string; replies: number }> = [];
+    for (let i = 29; i >= 0; i--) {
+      const d = localDay(now - i * DAY_MS, tz);
+      if (!days.some((x) => x.date === d)) days.push({ date: d, replies: byDay.get(d) ?? 0 });
+    }
+    return reply.send({
+      month,
+      daily: days,
+      clients: perClient.map((c) => {
+        const unlimited = Boolean(c.billing_exempt) || c.ai_credits === UNLIMITED;
+        const limit = unlimited ? null : Math.max(0, Number(c.ai_credits ?? 0)) + Number(c.ai_bonus_credits ?? 0);
+        return {
+          id: c.id,
+          name: c.name,
+          planName: c.plan_name,
+          replies: Number(c.replies),
+          used: Number(c.used),
+          limit,
+          unlimited,
+        };
+      }),
+    });
   });
 };

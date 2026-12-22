@@ -525,7 +525,7 @@ export function LeadsView() {
 
   return (
     <BoardContext.Provider value={ctx}>
-      <div className="animate-fade-in flex min-w-0 flex-col gap-5 pb-24">
+      <div className="page-fill animate-fade-in flex min-w-0 flex-col gap-5">
         {/* Row 1: welcome + view toggle */}
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
@@ -622,6 +622,12 @@ export function LeadsView() {
           loading={firstLoad}
         />
 
+        {/* Only this part scrolls on desktop: the header, search and pipeline stay in view. */}
+        <div
+          className={`page-scroll crm-scroll flex min-w-0 flex-col gap-4 lg:-mx-1 lg:px-1 ${selectedCount > 0 ? "pb-24" : "pb-4"} ${
+            view === "table" && visibleItems.length > 0 ? "lg:!overflow-hidden" : ""
+          }`}
+        >
         {narrowed && !firstLoad && (
           <div className="flex flex-wrap items-center gap-2 text-sm text-slate-600 dark:text-slate-400">
             <span>
@@ -766,8 +772,9 @@ export function LeadsView() {
             })}
           </div>
         ) : (
-          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card dark:border-slate-800 dark:bg-slate-900">
+          <div className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-card dark:border-slate-800 dark:bg-slate-900 lg:min-h-[240px] lg:flex-1">
             <LeadBoardTable
+              fillHeight
               leads={visibleItems}
               mode="flat"
               headerSelect={
@@ -776,6 +783,7 @@ export function LeadsView() {
             />
           </div>
         )}
+        </div>
       </div>
 
       {/* Bulk action bar */}

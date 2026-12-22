@@ -6,6 +6,7 @@
  * LEAD_DESK_ADMIN_PASSWORD) or with `npm run admin:create`. The admin then creates every other
  * login in the admin panel and hands the email and password to the person.
  */
+import { adminTimezone, creditStatus } from "./aiCredits.js";
 import { randomBytes } from "node:crypto";
 import argon2 from "argon2";
 import type { Db } from "./db.js";
@@ -198,6 +199,8 @@ export async function formatAdminAccount(tenants: TenantRegistry, account: Accou
         }
       : null,
     billing: await billingSummary(control, account),
+    aiBonusCredits: Number(account.ai_bonus_credits ?? 0),
+    aiCredits: await creditStatus(control, account.id, adminTimezone()),
     stats: await tenantStats(tenants, account.id),
   };
 }

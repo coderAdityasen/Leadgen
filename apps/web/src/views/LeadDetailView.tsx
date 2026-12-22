@@ -1,4 +1,5 @@
 import { followUpLabel, fromLocalInput, quickFollowUps, toLocalInput } from "../followUp.js";
+import { aiReasonLabel } from "../aiReasons.js";
 import { useEffect, useRef, useState } from "react";
 import { runText, type RunItem } from "../automationRules.js";
 import { apiRequest } from "../api.js";
@@ -46,6 +47,7 @@ interface LeadMessage {
   waTimestamp: string;
   aiState: string | null;
   aiReason: string | null;
+  mediaId?: string | null;
 }
 
 interface QuickReply {
@@ -201,6 +203,12 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   const [startAtStep, setStartAtStep] = useState(1);
   const [ruleRuns, setRuleRuns] = useState<RunItem[]>([]);
   const [timelineMessages, setTimelineMessages] = useState<LeadMessage[]>([]);
+  // The timeline reads oldest -> newest like a chat: keep it scrolled to the newest message.
+  const timelineRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = timelineRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [timelineMessages]);
   const [notesError, setNotesError] = useState<string | null>(null);
   // Last notes value known to be persisted on the server; used to detect unsaved edits.
   // Server notes the current edit started from; sent as notesBase so a stale page can't wipe
@@ -578,19 +586,19 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   }
 
   return (
-    <div className="view-container animate-fade-in space-y-6">
+    <div className="view-container page-fill animate-fade-in space-y-6">
       {/* View Header */}
       <div className="view-header flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-4 min-w-0">
           <button
             className="btn btn-secondary text-sm px-3.5 py-2 rounded-lg"
             onClick={() => navigate("/leads")}
           >
             ← Back
           </button>
-          <div>
-            <div className="flex items-center gap-3">
-              <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white m-0">
+          <div className="min-w-0">
+            <div className="flex items-center gap-3 min-w-0">
+              <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white m-0 truncate" title={lead.displayName}>
                 {lead.displayName}
               </h1>
               {lead.archivedAt && (
@@ -656,9 +664,10 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Desktop: each column scrolls on its own under the fixed header. */}
+      <div className="page-cols grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Column: Properties & Automation Toggles */}
-        <div className="lg:col-span-5 space-y-6">
+        <div className="page-col crm-scroll lg:col-span-5 space-y-6">
           <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-5">
             <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">
               Automation &amp; Controls
@@ -1026,7 +1035,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
         </div>
 
         {/* Right Column: Lead Notes & Conversation Timeline */}
-        <div className="lg:col-span-7 space-y-6">
+        <div className="page-col crm-scroll lg:col-span-7 space-y-6">
           {/* Notes Card */}
           <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-6 shadow-sm space-y-4">
             <div className="flex items-center justify-between">
@@ -1268,7 +1277,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                 <p className="text-sm">No messages exchanged with this lead yet.</p>
               </div>
             ) : (
-              <div className="space-y-4 max-h-[560px] overflow-y-auto p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
+              <div ref={timelineRef} className="crm-scroll space-y-4 max-h-[560px] overflow-y-auto p-4 rounded-xl bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-800">
                 {timelineMessages.map((msg) => (
                   <div
                     key={msg.id}
@@ -1284,9 +1293,19 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                       }`}
                     >
                       <div className="text-xs font-semibold mb-1 opacity-75">
-                        {msg.direction === "inbound" ? "Customer" : "Lead Desk"}
+                        {msg.direction === "inbound" ? "Customer" : "You"}
                       </div>
-                      <p className="whitespace-pre-wrap break-words font-sans m-0">{displayMessageBody(msg.body, msg.mediaType)}</p>
+                      {msg.mediaId && (
+                        <a href={`/api/v1/media/${encodeURIComponent(msg.mediaId)}`} target="_blank" rel="noreferrer" className="mb-2 block">
+                          <img
+                            src={`/api/v1/media/${encodeURIComponent(msg.mediaId)}`}
+                            alt="Image sent with this message"
+                            loading="lazy"
+                            className="max-h-56 w-full max-w-[16rem] rounded-xl object-cover"
+                          />
+                        </a>
+                      )}
+                      <p className="whitespace-pre-wrap wrap-anywhere font-sans m-0">{displayMessageBody(msg.body, msg.mediaType)}</p>
                       <div className="flex items-center justify-end gap-1 mt-1 text-[10px] opacity-70">
                         <span>
                           {new Date(msg.waTimestamp).toLocaleString([], {
@@ -1311,7 +1330,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                         <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-slate-200 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-medium">
                           AI: {msg.aiState}
                         </span>
-                        {msg.aiReason && <span>({msg.aiReason})</span>}
+                        {msg.aiReason && <span>({aiReasonLabel(msg.aiReason)})</span>}
                       </div>
                     )}
                   </div>

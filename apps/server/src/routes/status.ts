@@ -1,6 +1,7 @@
 import type { FastifyPluginAsync } from "fastify";
 import { requireOperatorSession } from "../auth.js";
 import type { DeskPolicy } from "../policy.js";
+import { effectiveAi } from "../aiCredits.js";
 import { dripDayStatus } from "../dripDays.js";
 
 export const statusRoutes: FastifyPluginAsync = async (app) => {
@@ -157,8 +158,10 @@ export const statusRoutes: FastifyPluginAsync = async (app) => {
 
     // 6. AI metrics
     const aiSettings = await db
-      .prepare("SELECT api_key_ciphertext FROM ai_settings WHERE id = 1")
+      .prepare("SELECT * FROM ai_settings WHERE id = 1")
       .get() as any;
+    // The desk's own key if it has one, otherwise the admin's platform key.
+    const effective = await effectiveAi(app.control, aiSettings);
     const lastSuccessRow = await db
       .prepare(
         "SELECT created_at FROM message_log WHERE ai_state = 'drafted' ORDER BY created_at DESC LIMIT 1"
@@ -190,7 +193,9 @@ export const statusRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const ai = {
-      keySet: Boolean(aiSettings?.api_key_ciphertext),
+      keySet: Boolean(effective.ciphertext && effective.nonce),
+      source: effective.source,
+      model: effective.model,
       lastSuccessAt: lastSuccessRow?.created_at
         ? new Date(lastSuccessRow.created_at).toISOString()
         : null,

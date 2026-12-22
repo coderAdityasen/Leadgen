@@ -1,6 +1,8 @@
 @tailwind base;
 @tailwind components;
-@tailwind utilities;
+
+/* Order matters: element and component styles come BEFORE the utilities, so a utility
+   on an element (p-0, w-64, max-w-2xl, text-sm, md:text-base...) always wins over them. */
 
 /* Design Tokens & CSS Variables */
 :root {
@@ -149,29 +151,12 @@ p {
   margin: 0 0 12px;
 }
 
-.font-mono {
-  font-family: var(--font-mono);
-}
-
-.text-xs { font-size: 12px; line-height: 1.4; }
-.text-sm { font-size: 14px; line-height: 1.45; }
-.text-base { font-size: 16px; line-height: 1.5; }
-.text-lg { font-size: 18px; line-height: 1.4; }
-.text-xl { font-size: 20px; line-height: 1.35; }
-.text-2xl { font-size: 24px; line-height: 1.3; }
-.text-3xl { font-size: 32px; line-height: 1.25; }
-
 .muted {
   color: var(--color-text-muted);
 }
 
 .bold {
   font-weight: 600;
-}
-
-.whitespace-pre {
-  white-space: pre-wrap;
-  word-break: break-word;
 }
 
 /* Layout Architecture */
@@ -232,12 +217,122 @@ p {
   overflow-y: auto;
   overscroll-behavior: contain;
   background-color: var(--color-canvas);
+  /* A column, so a workspace page (.page-fill) can take exactly the height that is left
+     under the billing banner. Ordinary pages keep their natural height and .main scrolls. */
+  display: flex;
+  flex-direction: column;
+}
+
+.main > * {
+  flex-shrink: 0;
 }
 
 @media (max-width: 768px) {
   .main {
     padding: 20px 16px;
   }
+}
+
+/* Workspace pages (desktop): the page is pinned to the window. Its header, filters and
+   pipeline stay in place and only the part marked .page-scroll scrolls. .page-cols splits
+   that part into columns that each scroll on their own. On narrow screens the page flows
+   and .main scrolls, as before. */
+@media (min-width: 1024px) {
+  .main > .page-fill {
+    flex: 1 1 0%;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .page-fill > * {
+    flex-shrink: 0;
+  }
+
+  .page-fill > .page-scroll {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: auto;
+    overscroll-behavior: contain;
+  }
+
+  /* Blocks inside the scroll area keep their own height (a flex column would otherwise squash
+     them to fit). Zero specificity, so a utility such as lg:flex-1 on one child still wins. */
+  :where(.page-fill > .page-scroll) > * {
+    flex-shrink: 0;
+  }
+
+  .page-fill > .page-cols {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: hidden;
+    align-items: stretch;
+    /* grid layouts: one row exactly as tall as the space left, not as tall as the content */
+    grid-template-rows: minmax(0, 1fr);
+  }
+
+  .page-cols > .page-col {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    /* room for focus rings and card shadows at the edges of the scroll box */
+    padding: 2px 6px 16px 2px;
+  }
+}
+
+/* Long unbroken text (links, IDs, pasted numbers) wraps instead of widening its column. */
+.wrap-anywhere {
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+/* Table headers stay visible while the rows under them scroll. */
+.sticky-head thead th,
+.page-scroll .table th,
+.page-scroll .data-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background-color: #f8fafc;
+}
+
+.dark .sticky-head thead th,
+.dark .page-scroll .table th,
+.dark .page-scroll .data-table th {
+  background-color: #1e293b;
+}
+
+/* Chart tokens. Series colours were validated for colour-vision separation on these exact
+   card surfaces (#ffffff light, #0f172a dark); light-mode slots 2-4 are under 3:1 on white,
+   so every chart ships a legend and a table view. */
+:root {
+  --viz-1: #4f46e5;
+  --viz-2: #f47230;
+  --viz-3: #00b894;
+  --viz-4: #f2a600;
+  --viz-other: #94a3b8;
+  --viz-surface: #ffffff;
+  --viz-grid: #eef2f6;
+  --viz-axis: #cbd5e1;
+  --viz-ink: #0f172a;
+  --viz-ink-2: #64748b;
+  --viz-up: #15803d;
+  --viz-down: #be123c;
+}
+
+.dark {
+  --viz-1: #818cf8;
+  --viz-2: #e76624;
+  --viz-3: #00a888;
+  --viz-4: #d28e05;
+  --viz-other: #64748b;
+  --viz-surface: #0f172a;
+  --viz-grid: #1e293b;
+  --viz-axis: #334155;
+  --viz-ink: #f1f5f9;
+  --viz-ink-2: #94a3b8;
+  --viz-up: #4ade80;
+  --viz-down: #fb7185;
 }
 
 /* Navigation Links */
@@ -316,7 +411,6 @@ p {
 }
 
 .btn:focus-visible {
-  ring: 2px solid var(--primary);
   box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2);
 }
 
@@ -369,14 +463,12 @@ button.secondary:hover,
   color: #fecaca;
 }
 
-button.btn-sm,
 .btn-sm {
   padding: 8px 14px;
   font-size: 13px;
   border-radius: 8px;
 }
 
-button.btn-xs,
 .btn-xs {
   padding: 5px 10px;
   font-size: 12px;
@@ -402,11 +494,8 @@ button:disabled,
 }
 
 /* Form Controls & Inputs */
-input[type="text"],
-input[type="password"],
-input[type="number"],
-input[type="url"],
-input[type="email"],
+/* Low specificity on purpose (one element), so width/padding/text utilities on a field win. */
+input:where([type="text"], [type="password"], [type="number"], [type="url"], [type="email"]),
 textarea,
 select {
   width: 100%;
@@ -590,6 +679,10 @@ select:focus {
   max-width: 560px;
   padding: 28px;
   animation: scaleIn 0.15s ease-out;
+  /* Tall content scrolls inside the dialog instead of pushing its top off the screen. */
+  max-height: calc(100vh - 32px);
+  max-height: calc(100dvh - 32px);
+  overflow-y: auto;
 }
 
 /* Micro-animations */
@@ -604,20 +697,18 @@ select:focus {
 }
 
 /* CRM board: compact form controls (override the global input/select sizing above) */
-input.crm-ctl,
-select.crm-ctl,
-textarea.crm-ctl {
+.crm-ctl {
   padding: 6px 10px;
   font-size: 13px;
   line-height: 1.4;
   border-radius: 8px;
 }
 
-select.crm-ctl {
+.crm-ctl:is(select) {
   padding-right: 28px;
 }
 
-input.crm-search {
+.crm-search {
   padding: 10px 14px 10px 40px;
   border-radius: 999px;
   font-size: 14px;
@@ -638,4 +729,12 @@ input.crm-search {
 
 .dark .crm-scroll {
   scrollbar-color: #334155 transparent;
+}
+
+@tailwind utilities;
+
+/* Helpers that must win over Tailwind's own class of the same name. */
+.whitespace-pre {
+  white-space: pre-wrap;
+  word-break: break-word;
 }

@@ -33,6 +33,8 @@ import { sessionRoutes } from "./routes/session.js";
 import { leadsRoutes } from "./routes/leads.js";
 import { bulkRoutes } from "./routes/bulk.js";
 import { sourcesRoutes } from "./routes/sources.js";
+import { reportsRoutes } from "./routes/reports.js";
+import { mediaRoutes } from "./routes/media.js";
 import { policyRoutes } from "./routes/policy.js";
 import { extensionOutboundRoutes } from "./routes/extensionOutbound.js";
 import { outboundRoutes } from "./routes/outbound.js";
@@ -175,6 +177,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   await app.register(leadsRoutes, { prefix: "/api/v1" });
   await app.register(bulkRoutes, { prefix: "/api/v1" });
   await app.register(sourcesRoutes, { prefix: "/api/v1" });
+  await app.register(reportsRoutes, { prefix: "/api/v1" });
   await app.register(automationRoutes, { prefix: "/api/v1" });
   await app.register(policyRoutes, { prefix: "/api/v1" });
   await app.register(extensionOutboundRoutes, { prefix: "/api/v1" });
@@ -182,6 +185,7 @@ export async function buildApp(options: AppOptions = {}): Promise<FastifyInstanc
   await app.register(pairingRoutes, { prefix: "/api/v1" });
   await app.register(extensionDeviceRoutes, { prefix: "/api/v1" });
   await app.register(sequencesRoutes, { prefix: "/api/v1" });
+  await app.register(mediaRoutes, { prefix: "/api/v1" });
   await app.register(inboundRoutes, { prefix: "/api/v1" });
   await app.register(messagesRoutes, { prefix: "/api/v1" });
   await app.register(aiSettingsRoutes, { prefix: "/api/v1" });

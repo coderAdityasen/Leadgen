@@ -119,7 +119,7 @@ export function ConnectionView() {
       )}
 
       {/* Connected Devices Table */}
-      <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-0 shadow-sm overflow-hidden">
+      <div className="card bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl !p-0 shadow-sm overflow-hidden">
         {loading ? (
           <div className="py-16 text-center text-slate-400 dark:text-slate-500">
             <div className="inline-block w-6 h-6 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin mb-2" />
@@ -143,17 +143,16 @@ export function ConnectionView() {
             </button>
           </div>
         ) : (
-          <div className="overflow-x-auto">
+          <div className="overflow-x-auto crm-scroll">
             <table className="w-full text-left text-sm divide-y divide-slate-200 dark:divide-slate-800">
               <thead className="bg-slate-50 dark:bg-slate-800/60 text-xs uppercase font-semibold text-slate-500 dark:text-slate-400">
                 <tr>
-                  <th className="px-5 py-3.5">Device Label</th>
-                  <th className="px-5 py-3.5">Status</th>
-                  <th className="px-5 py-3.5">WhatsApp Push Name</th>
-                  <th className="px-5 py-3.5">WhatsApp JID</th>
-                  <th className="px-5 py-3.5">Last Seen</th>
-                  <th className="px-5 py-3.5">Paired At</th>
-                  <th className="px-5 py-3.5 text-right">Actions</th>
+                  <th className="whitespace-nowrap px-4 py-3.5">Device</th>
+                  <th className="whitespace-nowrap px-3 py-3.5">Status</th>
+                  <th className="whitespace-nowrap px-3 py-3.5">WhatsApp account</th>
+                  <th className="whitespace-nowrap px-3 py-3.5">Last seen</th>
+                  <th className="whitespace-nowrap px-3 py-3.5">Paired</th>
+                  <th className="whitespace-nowrap px-4 py-3.5 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/60">
@@ -188,13 +187,15 @@ export function ConnectionView() {
                       key={device.id}
                       className="hover:bg-slate-50/70 dark:hover:bg-slate-800/40 transition-colors"
                     >
-                      <td className="px-5 py-4">
-                        <span className="font-semibold text-sm text-slate-900 dark:text-white">
+                      <td className="px-4 py-3.5">
+                        <span className="block max-w-[14rem] truncate font-semibold text-sm text-slate-900 dark:text-white" title={device.label}>
                           {device.label}
                         </span>
-                        <div className="text-xs text-slate-400 font-mono mt-0.5">{device.id}</div>
+                        <div className="max-w-[12rem] truncate text-xs text-slate-400 font-mono mt-0.5" title={device.id}>
+                          {device.id}
+                        </div>
                       </td>
-                      <td className="px-5 py-4 whitespace-nowrap">
+                      <td className="px-3 py-3.5 whitespace-nowrap">
                         {statusBadge}
                         {device.grace && device.leaseUntil && (
                           <div className="text-xs text-slate-400 mt-1">
@@ -202,31 +203,35 @@ export function ConnectionView() {
                           </div>
                         )}
                       </td>
-                      <td className="px-5 py-4 text-sm text-slate-700 dark:text-slate-300">
-                        {device.waPushName || "—"}
+                      <td className="px-3 py-3.5">
+                        <span className="block max-w-[14rem] truncate text-sm text-slate-700 dark:text-slate-300" title={device.waPushName || undefined}>
+                          {device.waPushName || "—"}
+                        </span>
+                        {device.waJid && (
+                          <div className="max-w-[14rem] truncate font-mono text-xs text-slate-400" title={device.waJid}>
+                            {device.waJid}
+                          </div>
+                        )}
                       </td>
-                      <td className="px-5 py-4 font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {device.waJid || "—"}
+                      <td className="px-3 py-3.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap" title={new Date(device.lastSeenAt).toLocaleString()}>
+                        {new Date(device.lastSeenAt).toLocaleString(undefined, { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}
                       </td>
-                      <td className="px-5 py-4 text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {new Date(device.lastSeenAt).toLocaleString()}
+                      <td className="px-3 py-3.5 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {new Date(device.pairedAt).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" })}
                       </td>
-                      <td className="px-5 py-4 text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {new Date(device.pairedAt).toLocaleDateString()}
-                      </td>
-                      <td className="px-5 py-4 text-right whitespace-nowrap">
-                        <div className="flex items-center justify-end gap-2">
+                      <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                        <div className="flex items-center justify-end gap-1.5">
                           {!device.revokedAt && !device.sender && (
                             <button
-                              className="btn btn-secondary text-xs px-3 py-1.5 rounded-lg"
+                              className="btn btn-secondary btn-xs"
                               onClick={() => handleMakeSender(device.id)}
                             >
-                              Make Sender
+                              Make sender
                             </button>
                           )}
                           {!device.revokedAt && (
                             <button
-                              className="btn btn-danger text-xs px-3 py-1.5 rounded-lg"
+                              className="btn btn-danger btn-xs"
                               onClick={() => handleRevoke(device.id)}
                             >
                               Revoke

@@ -1,10 +1,14 @@
 /**
  * Plans & Billing for account owners, and the Razorpay webhook.
  *
- * Flow: owner picks a plan -> POST /billing/subscribe creates a Razorpay subscription ->
- * the browser opens Razorpay Checkout -> POST /billing/verify (signature check + fetch the
- * subscription from Razorpay) unlocks immediately; the webhook is the source of truth for every
- * later renewal, failure, halt and cancellation.
+ * Simple monthly payments, no auto-pay: the owner comes to the Billing page each month and pays
+ * for one period. POST /billing/order creates a one-time Razorpay order for the chosen plan ->
+ * the browser opens Razorpay Checkout -> POST /billing/verify (signature check) adds the period
+ * to paid_until right away; the `order.paid` / `payment.captured` webhook does the same if the
+ * browser closed before verifying. Either way an order is applied exactly once.
+ *
+ * Accounts that started a Razorpay auto-pay subscription before this change keep it until they
+ * cancel it (POST /billing/cancel); its webhooks are still applied.
  */
 import type { FastifyPluginAsync, FastifyReply } from "fastify";
 import { generateUlid } from "@leaddesk/shared";
@@ -13,19 +17,32 @@ import {
   RazorpayError,
   applySubscription,
   billingSummary,
+  applyOrderPaid,
   cancelRazorpaySubscription,
-  createRazorpaySubscription,
+  createRazorpayOrder,
   fetchRazorpaySubscription,
   formatPayment,
   formatPlan,
   razorpayConfig,
   verifyCheckoutSignature,
+  verifyOrderSignature,
   verifyWebhookSignature,
   type PaymentRow,
   type PlanRow,
   type RzSubscription,
 } from "../billing.js";
 import { getAccount } from "../tenancy.js";
+import { creditStatus } from "../aiCredits.js";
+import type { Db } from "../db.js";
+
+export async function deskTimezone(db: Db): Promise<string> {
+  try {
+    const row = (await db.prepare("SELECT timezone FROM operator LIMIT 1").get()) as { timezone?: string } | undefined;
+    return row?.timezone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
 
 const fail = (reply: FastifyReply, status: number, code: string, message: string) =>
   reply.code(status).send({ error: { code, message, details: {} } });
@@ -59,11 +76,12 @@ export const billingRoutes: FastifyPluginAsync = async (app) => {
       razorpayEnabled: Boolean(cfg),
       keyId: cfg?.keyId ?? null,
       payments,
+      aiCredits: await creditStatus(app.control, accountId, await deskTimezone(app.db)),
     });
   });
 
-  // POST /billing/subscribe { planId }
-  app.post("/billing/subscribe", async (request, reply) => {
+  // POST /billing/order { planId } — one month (the plan's period) paid once, no auto-pay
+  app.post("/billing/order", async (request, reply) => {
     await requireOperatorSession(request, reply);
     const { accountId } = request as unknown as AuthedRequest;
     const cfg = razorpayConfig();
@@ -76,37 +94,35 @@ export const billingRoutes: FastifyPluginAsync = async (app) => {
       typeof planId === "string"
         ? (await app.control.prepare("SELECT * FROM plan WHERE id = ? AND active = 1").get(planId) as PlanRow | undefined)
         : undefined;
-    if (!plan || !plan.razorpay_plan_id) return fail(reply, 400, "plan_unavailable", "This plan is not available.");
+    if (!plan) return fail(reply, 400, "plan_unavailable", "This plan is not available.");
 
-    if (account.rz_subscription_id && LIVE.has(account.rz_subscription_status ?? "") && account.plan_id === plan.id) {
-      return fail(reply, 409, "already_subscribed", "You are already subscribed to this plan.");
-    }
-
-    // Still paid up (plan change, or re-subscribing after cancelling): the new subscription's
-    // first charge waits for the end of the paid period, so nobody pays twice for the same days.
     const now = Date.now();
-    const startAt = account.paid_until && account.paid_until > now + 10 * 60_000 ? account.paid_until : undefined;
-
-    let sub: RzSubscription;
+    let order: { id: string };
     try {
-      sub = await createRazorpaySubscription({ planId: plan.razorpay_plan_id, accountId, startAt });
+      order = await createRazorpayOrder({ amountPaise: plan.price_paise, accountId, planId: plan.id, receipt: `${accountId}-${now}` });
     } catch (err) {
-      request.log.warn({ err }, "razorpay subscription create failed");
+      request.log.warn({ err }, "razorpay order create failed");
       return providerFailure(reply, err);
     }
-    // A checkout abandoned earlier leaves a 'created' subscription; it simply expires at Razorpay.
+    const periodDays = Number(plan.period_days) || 30;
     await app.control
-      .prepare("UPDATE account SET rz_pending_subscription_id = ?, updated_at = ? WHERE id = ?")
-      .run(sub.id, now, accountId);
+      .prepare(
+        `INSERT INTO billing_order (id, account_id, plan_id, amount_paise, period_days, status, created_at)
+         VALUES (?, ?, ?, ?, ?, 'created', ?)`
+      )
+      .run(order.id, accountId, plan.id, plan.price_paise, periodDays, now);
 
     const user = await sessionUser(request);
+    const base = Math.max(account.paid_until ?? 0, now);
     return reply.send({
-      subscriptionId: sub.id,
+      orderId: order.id,
       keyId: cfg.keyId,
       planName: plan.name,
       amountPaise: plan.price_paise,
+      currency: "INR",
+      periodDays,
+      paidUntilAfter: new Date(base + periodDays * 86_400_000).toISOString(),
       prefill: { name: user?.display_name ?? account.name, email: user?.email && user.email.includes("@") ? user.email : "" },
-      startsAt: startAt ? new Date(startAt).toISOString() : null,
     });
   });
 
@@ -116,6 +132,24 @@ export const billingRoutes: FastifyPluginAsync = async (app) => {
     const { accountId } = request as unknown as AuthedRequest;
     const body = (request.body ?? {}) as Record<string, unknown>;
     const paymentId = body["razorpay_payment_id"];
+    const orderId = body["razorpay_order_id"];
+    if (typeof orderId === "string") {
+      const signature = body["razorpay_signature"];
+      if (typeof paymentId !== "string" || typeof signature !== "string") {
+        return fail(reply, 400, "validation", "Missing Razorpay payment details.");
+      }
+      const order = await app.control.prepare("SELECT account_id FROM billing_order WHERE id = ?").get(orderId) as
+        | { account_id: string }
+        | undefined;
+      if (!order || order.account_id !== accountId) {
+        return fail(reply, 400, "bad_signature", "This payment does not belong to your account.");
+      }
+      if (!verifyOrderSignature(orderId, paymentId, signature)) {
+        return fail(reply, 400, "bad_signature", "Payment could not be verified.");
+      }
+      await applyOrderPaid(app.control, { orderId, paymentId });
+      return reply.send({ billing: await billingSummary(app.control, (await getAccount(app.control, accountId))!) });
+    }
     const subscriptionId = body["razorpay_subscription_id"];
     const signature = body["razorpay_signature"];
     if (typeof paymentId !== "string" || typeof subscriptionId !== "string" || typeof signature !== "string") {
@@ -138,7 +172,7 @@ export const billingRoutes: FastifyPluginAsync = async (app) => {
     return reply.send({ billing: await billingSummary(app.control, (await getAccount(app.control, accountId))!) });
   });
 
-  // POST /billing/cancel — stop renewing at the end of the paid period
+  // POST /billing/cancel — turn off an old auto-pay subscription (paid time is kept)
   app.post("/billing/cancel", async (request, reply) => {
     await requireOperatorSession(request, reply);
     const { accountId } = request as unknown as AuthedRequest;
@@ -201,6 +235,22 @@ export const billingRoutes: FastifyPluginAsync = async (app) => {
           .prepare("INSERT OR IGNORE INTO webhook_event (id, type, received_at) VALUES (?, ?, ?)")
           .run(eventId, type, now);
         if (fresh.changes === 0) return reply.send({ ok: true, duplicate: true });
+      }
+
+      // One-time monthly payment captured (also covers a checkout closed before /verify ran).
+      const paymentEntity = event?.payload?.payment?.entity;
+      const orderEntity = event?.payload?.order?.entity;
+      if (type === "order.paid" || type === "payment.captured") {
+        const orderId =
+          typeof orderEntity?.id === "string" ? orderEntity.id : typeof paymentEntity?.order_id === "string" ? paymentEntity.order_id : null;
+        if (orderId && paymentEntity && typeof paymentEntity.id === "string") {
+          await applyOrderPaid(app.control, {
+            orderId,
+            paymentId: paymentEntity.id,
+            amountPaise: Number(paymentEntity.amount) || null,
+            paidAtMs: Number(paymentEntity.created_at) > 0 ? Number(paymentEntity.created_at) * 1000 : null,
+          });
+        }
       }
 
       const sub = event?.payload?.subscription?.entity as RzSubscription | undefined;

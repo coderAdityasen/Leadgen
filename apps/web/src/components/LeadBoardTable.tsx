@@ -24,13 +24,15 @@ interface LeadBoardTableProps {
   mode: "stage" | "flat";
   /** Header checkbox for the flat table. */
   headerSelect?: ReactNode;
+  /** Desktop: fill the parent's height and scroll inside, so the header row stays in view. */
+  fillHeight?: boolean;
 }
 
 const th =
-  "px-3 py-2.5 text-center text-[12px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-800 whitespace-nowrap";
+  "sticky top-0 z-[15] px-3 py-2.5 text-center text-[12px] font-bold uppercase tracking-wide text-slate-500 dark:text-slate-400 bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-800 whitespace-nowrap";
 const td = "px-3 py-3 align-top border-b border-slate-100 dark:border-slate-800/80";
 
-export function LeadBoardTable({ leads, mode, headerSelect }: LeadBoardTableProps) {
+export function LeadBoardTable({ leads, mode, headerSelect, fillHeight = false }: LeadBoardTableProps) {
   const { stages, colorFor, selected } = useBoard();
   const [sort, setSort] = useState<SortState>({ key: "created", dir: "desc" });
 
@@ -86,7 +88,7 @@ export function LeadBoardTable({ leads, mode, headerSelect }: LeadBoardTableProp
     isSel ? "bg-indigo-50 dark:bg-[#1a1d3a]" : "bg-white dark:bg-slate-900 group-hover:bg-slate-50 dark:group-hover:bg-[#151c2c]";
 
   return (
-    <div className="overflow-x-auto crm-scroll">
+    <div className={`overflow-x-auto crm-scroll ${fillHeight ? "lg:h-full lg:overflow-auto lg:overscroll-contain" : ""}`}>
       <table className={`w-full table-fixed border-separate border-spacing-0 text-left ${flat ? "min-w-[1586px]" : "min-w-[1596px]"}`}>
         <colgroup>
           <col style={{ width: 76 }} />
@@ -101,9 +103,9 @@ export function LeadBoardTable({ leads, mode, headerSelect }: LeadBoardTableProp
         </colgroup>
         <thead>
           <tr>
-            <th className={`${th} sticky left-0 z-20 w-[76px] min-w-[76px]`}>{headerSelect ?? "ID"}</th>
-            {flat ? sortHeader("name", "Personal details", "text-left lg:sticky lg:left-[76px] z-20") : (
-              <th className={`${th} lg:sticky lg:left-[76px] z-20 min-w-[250px]`}>Personal Details</th>
+            <th className={`${th} left-0 !z-30 w-[76px] min-w-[76px]`}>{headerSelect ?? "ID"}</th>
+            {flat ? sortHeader("name", "Personal details", "text-left lg:left-[76px] lg:!z-30") : (
+              <th className={`${th} lg:left-[76px] lg:!z-30 min-w-[250px]`}>Personal Details</th>
             )}
             {flat && sortHeader("stage", "Stage")}
             {flat ? sortHeader("created", "Company · Created") : <th className={th}>Additional Info</th>}

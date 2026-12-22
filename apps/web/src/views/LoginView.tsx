@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { AGENCY_NAME, AGENCY_SUPPORT_EMAIL, AGENCY_URL, LogoMark, PRODUCT_NAME } from "../components/Brand.js";
 import { apiRequest } from "../api.js";
 import { useRouter } from "../router.js";
 
@@ -44,11 +45,9 @@ export function LoginView() {
     <div className="min-h-screen flex items-center justify-center p-4 bg-slate-50 dark:bg-slate-950 transition-colors">
       <div className="card p-8 sm:p-10 w-full max-w-md shadow-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 animate-scale-in">
         <div className="text-center mb-8">
-          <div className="w-14 h-14 rounded-2xl bg-indigo-600 text-white flex items-center justify-center text-2xl font-black mx-auto mb-4 shadow-sm shadow-indigo-500/25">
-            LD
-          </div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white m-0">Sign in to Lead Desk</h1>
-          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5 mb-0">WhatsApp CRM &amp; automation</p>
+          <LogoMark size={56} className="mx-auto mb-4 drop-shadow-sm" />
+          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-white m-0">Sign in to {PRODUCT_NAME}</h1>
+          <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5 mb-0">WhatsApp CRM &amp; automation by {AGENCY_NAME}</p>
         </div>
 
         {error && (
@@ -105,6 +104,21 @@ export function LoginView() {
             password? Ask them to reset it.
           </p>
         </form>
+
+        <div className="mt-8 border-t border-slate-200 pt-5 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <p className="m-0">
+            Need help signing in?{" "}
+            <a href={`mailto:${AGENCY_SUPPORT_EMAIL}`} className="font-semibold text-indigo-600 no-underline hover:underline dark:text-indigo-400">
+              {AGENCY_SUPPORT_EMAIL}
+            </a>
+          </p>
+          <p className="m-0 mt-1.5">
+            Built &amp; supported by{" "}
+            <a href={AGENCY_URL} target="_blank" rel="noopener noreferrer" className="font-semibold text-indigo-600 no-underline hover:underline dark:text-indigo-400">
+              {AGENCY_NAME}
+            </a>
+          </p>
+        </div>
       </div>
     </div>
   );

@@ -43,6 +43,8 @@ export interface OutboundQueueRow {
   allow_during_quiet_hours: number;
   created_at: number;
   sent_at: number | null;
+  /** Image sent with the text (the text is its caption); NULL = text only. */
+  media_id?: string | null;
 }
 
 /**
@@ -326,6 +328,11 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
         WHERE id = ?
       `).run(deviceId, nowMs, claimExpiresAt, tokenHash, tokenHash, candidate.id);
 
+      const media = candidate.media_id
+        ? (await db.prepare("SELECT id, mime, filename, size FROM media_asset WHERE id = ?").get(candidate.media_id) as
+            | { id: string; mime: string; filename: string; size: number }
+            | undefined)
+        : undefined;
       return {
         item: {
           outboundId: candidate.id,
@@ -335,6 +342,8 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
           needsResolve: Boolean(candidate.needs_resolve),
           body: candidate.body,
           kind: candidate.kind,
+          // Absent for text-only messages, so older extensions see exactly what they saw before.
+          ...(media ? { media: { id: media.id, mime: media.mime, filename: media.filename, size: media.size } } : {}),
         },
         retryAfterMs: 0,
         reason: "claimed",

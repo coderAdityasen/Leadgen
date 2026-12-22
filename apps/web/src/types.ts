@@ -11,8 +11,8 @@ export interface BillingSummary {
   canSend: boolean;
   paidUntil: string | null;
   graceEndsAt: string | null;
-  plan: { id: string; name: string; pricePaise: number } | null;
-  /** Razorpay status: created|authenticated|active|pending|halted|cancelled|completed|paused */
+  plan: { id: string; name: string; pricePaise: number; periodDays: number; aiCredits: number } | null;
+  /** Old auto-pay subscription (accounts that set one up before monthly payments); new accounts have none. */
   subscription: { id: string; status: string } | null;
 }
 
@@ -23,9 +23,26 @@ export interface Plan {
   pricePaise: number;
   currency: "INR";
   features: string[];
+  /** AI replies included per month: -1 unlimited, 0 none */
+  aiCredits: number;
+  /** days one payment adds */
+  periodDays: number;
   active: boolean;
   position: number;
   razorpayPlanId: string | null;
+}
+
+/** This month's AI replies against the plan's allowance. */
+export interface CreditStatus {
+  unlimited: boolean;
+  limit: number | null;
+  planCredits: number;
+  bonusCredits: number;
+  used: number;
+  replies: number;
+  remaining: number | null;
+  month: string;
+  resetsOn: string;
 }
 
 export interface Payment {
@@ -51,6 +68,8 @@ export interface AdminAccount {
     lastLoginAt: string | null;
   } | null;
   billing: BillingSummary;
+  aiBonusCredits: number;
+  aiCredits: CreditStatus;
   stats: { leads: number; sentLast30d: number; lastDeviceSeenAt: string | null };
 }
 
@@ -84,15 +103,34 @@ export interface BillingResponse {
   razorpayEnabled: boolean;
   keyId: string | null;
   payments: Payment[];
+  aiCredits: CreditStatus;
 }
 
-export interface SubscribeResponse {
-  subscriptionId: string;
+/** A one-time Razorpay order for one period of a plan (no auto-pay). */
+export interface OrderResponse {
+  orderId: string;
   keyId: string;
   planName: string;
   amountPaise: number;
+  currency: "INR";
+  periodDays: number;
+  paidUntilAfter: string;
   prefill: { name: string; email: string };
-  startsAt: string | null;
+}
+
+export interface AiProviderSettings {
+  providerBaseUrl: string;
+  model: string;
+  apiKeySet: boolean;
+  apiKeyLast4: string | null;
+  maxCompletionTokens: number;
+  updatedAt: string;
+}
+
+export interface AiUsageReport {
+  month: string;
+  daily: Array<{ date: string; replies: number }>;
+  clients: Array<{ id: string; name: string; planName: string | null; replies: number; used: number; limit: number | null; unlimited: boolean }>;
 }
 
 export interface AdminOverview {
@@ -100,6 +138,7 @@ export interface AdminOverview {
   mrrPaise: number;
   razorpayEnabled: boolean;
   graceDays: number;
+  ai: { configured: boolean; model: string; repliesThisMonth: number };
 }
 
 /** A login the admin just created or reset. The password is shown once; only its hash is stored. */
