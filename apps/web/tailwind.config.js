@@ -35,10 +35,19 @@ export default {
         muted: "#64748B",
         line: "#E2E8F0",
       },
+      fontSize: {
+        xs: ["12px", "1.4"],
+        sm: ["14px", "1.45"],
+        base: ["16px", "1.5"],
+        lg: ["18px", "1.4"],
+        xl: ["20px", "1.35"],
+        "2xl": ["24px", "1.3"],
+        "3xl": ["32px", "1.25"],
+      },
       fontFamily: {
         sans: ["Inter", "system-ui", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Roboto", "sans-serif"],
         serif: ["Inter", "system-ui", "-apple-system", "sans-serif"],
-        mono: ["ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas", "monospace"],
+        mono: ["JetBrains Mono", "ui-monospace", "SFMono-Regular", "Menlo", "Monaco", "Consolas", "monospace"],
       },
       spacing: {
         "4.5": "1.125rem",

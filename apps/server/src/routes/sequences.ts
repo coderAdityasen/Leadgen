@@ -9,10 +9,30 @@ import {
 } from "../policy.js";
 
 import { invalidTemplateToken, renderTemplate, unfilledPlaceholders, type NameSource } from "../template.js";
+import { getMediaMeta, mediaMetaMap, mediaToApi, type MediaMeta } from "./media.js";
 
-/** Step as the API returns it; `placeholders` lists "[…]" fill-ins still in the text (N14). */
-function stepToApi(s: { id: string; position: number; delay_seconds: number; body: string }) {
-  return { id: s.id, position: s.position, delaySeconds: s.delay_seconds, body: s.body, placeholders: unfilledPlaceholders(s.body) };
+type StepRow = { id: string; position: number; delay_seconds: number; body: string; media_id?: string | null };
+
+/**
+ * Step as the API returns it; `placeholders` lists "[…]" fill-ins still in the text (N14).
+ * `media` is the image sent with the step (its text becomes the caption), or null.
+ */
+function stepToApi(s: StepRow, media?: Map<string, MediaMeta>) {
+  const meta = s.media_id ? media?.get(s.media_id) : undefined;
+  return {
+    id: s.id,
+    position: s.position,
+    delaySeconds: s.delay_seconds,
+    body: s.body,
+    placeholders: unfilledPlaceholders(s.body),
+    mediaId: meta ? meta.id : null,
+    media: meta ? mediaToApi(meta) : null,
+  };
+}
+
+async function stepsToApi(db: Db, steps: StepRow[]) {
+  const media = await mediaMetaMap(db, steps.map((st) => st.media_id));
+  return steps.map((st) => stepToApi(st, media));
 }
 
 function placeholderWarnings(steps: { position: number; body: string }[]): string[] {
@@ -115,7 +135,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: seq.name,
       enabled: Boolean(seq.enabled),
       noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
-      steps: steps.map(stepToApi),
+      steps: await stepsToApi(db, steps),
       warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),
       updatedAt: new Date(seq.updated_at).toISOString(),
@@ -171,7 +191,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: newName,
       enabled: Boolean(newEnabled),
       noReplyWaitHours: newWait,
-      steps: steps.map(stepToApi),
+      steps: await stepsToApi(db, steps),
       warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),
       updatedAt: new Date(now).toISOString(),
@@ -226,7 +246,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     await requireOperatorSession(request, reply);
     const { sequenceId } = request.params as { sequenceId: string };
     const body = (request.body ?? {}) as {
-      steps?: Array<{ delaySeconds: number; body: string }>;
+      steps?: Array<{ delaySeconds: number; body: string; mediaId?: string | null }>;
     };
     const db = app.db;
 
@@ -267,10 +287,22 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
           error: { code: "validation", message: `Step ${i}: only {{display_name}} and {{first_name}} placeholders are allowed.`, details: {} },
         });
       }
+      if (step.mediaId !== undefined && step.mediaId !== null) {
+        if (typeof step.mediaId !== "string" || !(await getMediaMeta(db, step.mediaId))) {
+          return reply.code(400).send({
+            error: { code: "validation", message: `Step ${i + 1}: the image was not found. Upload it again.`, details: {} },
+          });
+        }
+      }
     }
 
     const now = Date.now();
-    const newSteps = body.steps.map((st, i) => ({ position: i, delay: Math.floor(st.delaySeconds), body: st.body.trim() }));
+    const newSteps = body.steps.map((st, i) => ({
+      position: i,
+      delay: Math.floor(st.delaySeconds),
+      body: st.body.trim(),
+      mediaId: typeof st.mediaId === "string" ? st.mediaId : null,
+    }));
     const enrollmentCount = await db.prepare("SELECT COUNT(*) as c FROM sequence_enrollment WHERE sequence_id = ?").get(sequenceId) as { c: number };
     const inUse = enrollmentCount.c > 0;
     let requeued = 0;
@@ -281,9 +313,9 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         await db.prepare("DELETE FROM sequence_step WHERE sequence_id = ?").run(sequenceId);
         for (const st of newSteps) {
           await db.prepare(`
-            INSERT INTO sequence_step (id, sequence_id, position, delay_seconds, body)
-            VALUES (?, ?, ?, ?, ?)
-          `).run(generateUlid("stp"), sequenceId, st.position, st.delay, st.body);
+            INSERT INTO sequence_step (id, sequence_id, position, delay_seconds, body, media_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+          `).run(generateUlid("stp"), sequenceId, st.position, st.delay, st.body, st.mediaId);
         }
         await db.prepare("UPDATE sequence SET updated_at = ? WHERE id = ?").run(now, sequenceId);
       });
@@ -293,7 +325,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       // edited in place, steps can be added at the end, and a removed step must not have been
       // reached by anyone. Unsent queued messages of an edited step get the new text.
       const existing = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? ORDER BY position ASC").all(sequenceId) as
-        { id: string; position: number; delay_seconds: number; body: string }[];
+        { id: string; position: number; delay_seconds: number; body: string; media_id: string | null }[];
       const removed = existing.filter((st) => st.position >= newSteps.length);
       if (removed.length) {
         const ids = removed.map((st) => st.id);
@@ -319,21 +351,29 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
           const old = existing[st.position];
           if (!old) {
             await db.prepare(`
-              INSERT INTO sequence_step (id, sequence_id, position, delay_seconds, body)
-              VALUES (?, ?, ?, ?, ?)
-            `).run(generateUlid("stp"), sequenceId, st.position, st.delay, st.body);
+              INSERT INTO sequence_step (id, sequence_id, position, delay_seconds, body, media_id)
+              VALUES (?, ?, ?, ?, ?, ?)
+            `).run(generateUlid("stp"), sequenceId, st.position, st.delay, st.body, st.mediaId);
             continue;
           }
-          if (old.body === st.body && old.delay_seconds === st.delay) continue;
-          await db.prepare("UPDATE sequence_step SET delay_seconds = ?, body = ? WHERE id = ?").run(st.delay, st.body, old.id);
+          const mediaChanged = (old.media_id ?? null) !== st.mediaId;
+          if (old.body === st.body && old.delay_seconds === st.delay && !mediaChanged) continue;
+          await db.prepare("UPDATE sequence_step SET delay_seconds = ?, body = ?, media_id = ? WHERE id = ?").run(st.delay, st.body, st.mediaId, old.id);
+          if (mediaChanged && old.body === st.body) {
+            // Unsent messages of this step get the new image (or lose the removed one).
+            const changed = await db.prepare(`
+              UPDATE outbound_queue SET media_id = ? WHERE step_id = ? AND status IN ('queued', 'needs_approval')
+            `).run(st.mediaId, old.id);
+            requeued += changed.changes;
+          }
           if (old.body !== st.body) {
             const pending = await db.prepare(`
               SELECT q.id, l.display_name, l.name_is_placeholder FROM outbound_queue q JOIN lead l ON l.id = q.lead_id
               WHERE q.step_id = ? AND q.status IN ('queued', 'needs_approval')
             `).all(old.id) as { id: string; display_name: string; name_is_placeholder: number }[];
             for (const q of pending) {
-              await db.prepare("UPDATE outbound_queue SET body = ? WHERE id = ? AND status IN ('queued', 'needs_approval')")
-                .run(renderStepBody(st.body, q, policy.name_fallback), q.id);
+              await db.prepare("UPDATE outbound_queue SET body = ?, media_id = ? WHERE id = ? AND status IN ('queued', 'needs_approval')")
+                .run(renderStepBody(st.body, q, policy.name_fallback), st.mediaId, q.id);
               requeued++;
             }
           }
@@ -349,7 +389,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: seq.name,
       enabled: Boolean(seq.enabled),
       noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
-      steps: updatedSteps.map(stepToApi),
+      steps: await stepsToApi(db, updatedSteps),
       inUse,
       updatedQueuedMessages: requeued,
       warnings: placeholderWarnings(updatedSteps),
@@ -626,8 +666,8 @@ export async function enrollLeadInSequence(
     await db.prepare(`
       INSERT INTO outbound_queue (
         id, lead_id, phone_id, to_e164, to_jid, needs_resolve, body, kind, status,
-        earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at, claim_priority
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?, ?)
+        earliest_due_at, due_at, enrollment_id, step_id, idempotency_key, allow_during_quiet_hours, created_at, claim_priority, media_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'sequence', 'queued', ?, ?, ?, ?, ?, 0, ?, ?, ?)
     `).run(
       outboundId,
       leadId,
@@ -642,7 +682,8 @@ export async function enrollLeadInSequence(
       step0.id,
       stepIdempotencyKey,
       now,
-      opts.claimPriority ?? null
+      opts.claimPriority ?? null,
+      step0.media_id ?? null
     );
   });
 

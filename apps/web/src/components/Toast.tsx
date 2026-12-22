@@ -1,3 +1,4 @@
+import { createPortal } from "react-dom";
 import { useCallback, useRef, useState } from "react";
 
 export interface ToastItem {
@@ -26,8 +27,12 @@ export function useToasts() {
   return { toasts, push, dismiss };
 }
 
+/**
+ * Rendered into <body> through a portal: as a page's first child it would otherwise count in the
+ * page's `space-y-*` spacing and push the heading down.
+ */
 export function ToastStack({ toasts, onDismiss }: { toasts: ToastItem[]; onDismiss: (id: number) => void }) {
-  return (
+  return createPortal(
     <div
       className="fixed top-4 right-4 left-4 sm:left-auto z-[120] flex flex-col items-end gap-2 pointer-events-none"
       aria-live="polite"
@@ -55,6 +60,7 @@ export function ToastStack({ toasts, onDismiss }: { toasts: ToastItem[]; onDismi
           </button>
         </div>
       ))}
-    </div>
+    </div>,
+    document.body
   );
 }

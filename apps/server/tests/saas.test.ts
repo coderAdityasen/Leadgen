@@ -210,63 +210,58 @@ describe("SaaS: accounts, isolation, invites, billing, admin", () => {
     expect(overview.accounts).toMatchObject({ total: 1, suspended: 1 });
   });
 
-  async function makePlan(name: string, pricePaise: number, rzId: string) {
-    rzResponses["POST /plans"] = { id: rzId };
-    const res = await app.inject({ method: "POST", url: "/api/v1/admin/plans", headers: admin, payload: { name, pricePaise, features: ["WhatsApp CRM"] } });
+  async function makePlan(name: string, pricePaise: number, extra: Record<string, unknown> = {}) {
+    const res = await app.inject({ method: "POST", url: "/api/v1/admin/plans", headers: admin, payload: { name, pricePaise, features: ["WhatsApp CRM"], ...extra } });
     expect(res.statusCode).toBe(201);
     return res.json().plan;
   }
 
-  const checkoutSig = (paymentId: string, subId: string) => createHmac("sha256", "rz-secret").update(`${paymentId}|${subId}`).digest("hex");
+  const orderSig = (orderId: string, paymentId: string) => createHmac("sha256", "rz-secret").update(`${orderId}|${paymentId}`).digest("hex");
+  const paidUntilOf = async (headers: Record<string, string>) =>
+    Date.parse((await app.inject({ method: "GET", url: "/api/v1/billing", headers })).json().billing.paidUntil);
 
-  it("subscribes through Razorpay Checkout and activates on a verified payment", async () => {
-    const plan = await makePlan("Starter", 49900, "plan_S1");
-    expect(plan.razorpayPlanId).toBe("plan_S1");
-    expect(calls[0]).toMatchObject({ method: "POST", path: "/plans", body: { period: "monthly", interval: 1, item: { amount: 49900, currency: "INR" } } });
+  it("pays one month at a time through Razorpay Checkout (one-time order, no auto-pay)", async () => {
+    const plan = await makePlan("Starter", 49900, { aiCredits: 300 });
+    expect(plan).toMatchObject({ aiCredits: 300, periodDays: 30 });
+    expect(calls).toHaveLength(0); // no Razorpay plan: orders need none
 
     const c = await newClient();
     const billing = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json();
     expect(billing).toMatchObject({ razorpayEnabled: true, keyId: "rzp_test_key" });
     expect(billing.plans.map((p: any) => p.name)).toEqual(["Starter"]);
 
-    rzResponses["POST /subscriptions"] = { id: "sub_A", status: "created", plan_id: "plan_S1" };
-    const sub = (await app.inject({ method: "POST", url: "/api/v1/billing/subscribe", headers: c.headers, payload: { planId: plan.id } })).json();
-    expect(sub).toMatchObject({ subscriptionId: "sub_A", keyId: "rzp_test_key", amountPaise: 49900, startsAt: null });
-    expect(calls.at(-1)!.body).toMatchObject({ plan_id: "plan_S1", total_count: 120, notes: { account_id: c.accountId } });
+    rzResponses["POST /orders"] = (body: any) => ({ id: "order_A", amount: body.amount, currency: "INR", status: "created" });
+    const order = (await app.inject({ method: "POST", url: "/api/v1/billing/order", headers: c.headers, payload: { planId: plan.id } })).json();
+    expect(order).toMatchObject({ orderId: "order_A", keyId: "rzp_test_key", amountPaise: 49900, periodDays: 30 });
+    expect(calls.at(-1)).toMatchObject({ method: "POST", path: "/orders", body: { amount: 49900, currency: "INR", notes: { account_id: c.accountId, plan_id: plan.id } } });
+    expect(calls.some((x) => x.path.startsWith("/subscriptions"))).toBe(false);
 
-    const bad = await app.inject({
-      method: "POST",
-      url: "/api/v1/billing/verify",
-      headers: c.headers,
-      payload: { razorpay_payment_id: "pay_1", razorpay_subscription_id: "sub_A", razorpay_signature: "00" },
-    });
-    expect(bad.json().error.code).toBe("bad_signature");
+    const verify = (headers: Record<string, string>, sig: string, orderId = "order_A", paymentId = "pay_1") =>
+      app.inject({ method: "POST", url: "/api/v1/billing/verify", headers, payload: { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: sig } });
 
-    const periodEnd = Math.floor((Date.now() + 30 * DAY) / 1000);
-    rzResponses["GET /subscriptions/sub_A"] = { id: "sub_A", status: "active", plan_id: "plan_S1", current_end: periodEnd };
-    const ok = await app.inject({
-      method: "POST",
-      url: "/api/v1/billing/verify",
-      headers: c.headers,
-      payload: { razorpay_payment_id: "pay_1", razorpay_subscription_id: "sub_A", razorpay_signature: checkoutSig("pay_1", "sub_A") },
-    });
-    expect(ok.json().billing).toMatchObject({
-      state: "active",
-      canSend: true,
-      plan: { name: "Starter" },
-      subscription: { id: "sub_A", status: "active" },
-      paidUntil: new Date(periodEnd * 1000).toISOString(),
-    });
-
-    // Another account cannot verify this subscription as its own.
+    expect((await verify(c.headers, "00")).json().error.code).toBe("bad_signature");
+    // Another account cannot claim this order.
     const other = await newClient("other@shop.in");
-    const stolen = await app.inject({
-      method: "POST",
-      url: "/api/v1/billing/verify",
-      headers: other.headers,
-      payload: { razorpay_payment_id: "pay_1", razorpay_subscription_id: "sub_A", razorpay_signature: checkoutSig("pay_1", "sub_A") },
-    });
-    expect(stolen.statusCode).toBe(400);
+    expect((await verify(other.headers, orderSig("order_A", "pay_1"))).statusCode).toBe(400);
+
+    const before = Date.now();
+    const ok = (await verify(c.headers, orderSig("order_A", "pay_1"))).json();
+    expect(ok.billing).toMatchObject({ state: "active", canSend: true, plan: { name: "Starter" }, subscription: null });
+    const paid1 = Date.parse(ok.billing.paidUntil);
+    expect(paid1).toBeGreaterThanOrEqual(before + 30 * DAY);
+    expect(paid1).toBeLessThan(before + 30 * DAY + 60_000);
+
+    // Verifying the same order again adds nothing.
+    await verify(c.headers, orderSig("order_A", "pay_1"));
+    expect(await paidUntilOf(c.headers)).toBe(paid1);
+
+    // Paying early next month adds the month after the time already paid.
+    rzResponses["POST /orders"] = (body: any) => ({ id: "order_B", amount: body.amount, currency: "INR", status: "created" });
+    await app.inject({ method: "POST", url: "/api/v1/billing/order", headers: c.headers, payload: { planId: plan.id } });
+    await verify(c.headers, orderSig("order_B", "pay_2"), "order_B", "pay_2");
+    expect(await paidUntilOf(c.headers)).toBe(paid1 + 30 * DAY);
+    const payments = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json().payments;
+    expect(payments).toHaveLength(2);
   });
 
   async function webhook(event: any, eventId: string, secret = "wh-secret") {
@@ -283,88 +278,71 @@ describe("SaaS: accounts, isolation, invites, billing, admin", () => {
     });
   }
 
-  it("webhooks renew, record payments once, and never extend an unpaid cycle", async () => {
-    const plan = await makePlan("Starter", 49900, "plan_S1");
+  it("order.paid webhook activates a payment once, even if the browser never verified it", async () => {
+    const plan = await makePlan("Starter", 49900);
     const c = await newClient();
-    rzResponses["POST /subscriptions"] = { id: "sub_W", status: "created", plan_id: "plan_S1" };
-    await app.inject({ method: "POST", url: "/api/v1/billing/subscribe", headers: c.headers, payload: { planId: plan.id } });
+    rzResponses["POST /orders"] = (body: any) => ({ id: "order_W", amount: body.amount, currency: "INR", status: "created" });
+    await app.inject({ method: "POST", url: "/api/v1/billing/order", headers: c.headers, payload: { planId: plan.id } });
 
-    const end1 = Math.floor((Date.now() + 30 * DAY) / 1000);
-    const charged = (end: number, payId: string) => ({
-      event: "subscription.charged",
+    const paid = (payId: string, amount = 49900) => ({
+      event: "order.paid",
       payload: {
-        subscription: { entity: { id: "sub_W", status: "active", plan_id: "plan_S1", current_end: end, notes: { account_id: c.accountId } } },
-        payment: { entity: { id: payId, amount: 49900, status: "captured", created_at: Math.floor(Date.now() / 1000) } },
+        payment: { entity: { id: payId, order_id: "order_W", amount, status: "captured", created_at: Math.floor(Date.now() / 1000) } },
+        order: { entity: { id: "order_W", amount: 49900, status: "paid" } },
       },
     });
 
-    expect((await webhook(charged(end1, "pay_W1"), "evt_1", "wrong")).statusCode).toBe(400);
-    expect((await webhook(charged(end1, "pay_W1"), "evt_1")).json()).toEqual({ ok: true });
-    expect((await webhook(charged(end1, "pay_W1"), "evt_1")).json()).toMatchObject({ duplicate: true });
+    expect((await webhook(paid("pay_W1"), "evt_1", "wrong")).statusCode).toBe(400);
+    // Underpaid: ignored.
+    await webhook(paid("pay_W0", 100), "evt_0");
+    expect((await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json().billing.state).toBe("expired");
 
-    let billing = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json();
-    expect(billing.billing).toMatchObject({ state: "active", subscription: { id: "sub_W", status: "active" } });
+    expect((await webhook(paid("pay_W1"), "evt_1")).json()).toEqual({ ok: true });
+    expect((await webhook(paid("pay_W1"), "evt_1")).json()).toMatchObject({ duplicate: true });
+    const first = await paidUntilOf(c.headers);
+    // The same payment reported again under another event id (payment.captured) adds nothing.
+    await webhook({ ...paid("pay_W1"), event: "payment.captured" }, "evt_2");
+    expect(await paidUntilOf(c.headers)).toBe(first);
+    const billing = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json();
+    expect(billing.billing).toMatchObject({ state: "active", plan: { name: "Starter" } });
     expect(billing.payments).toHaveLength(1);
     expect(billing.payments[0]).toMatchObject({ amountPaise: 49900, razorpayPaymentId: "pay_W1" });
-
-    // Renewal fails: Razorpay marks it pending with the next cycle's dates -> paid_until unchanged.
-    const end2 = end1 + 30 * 86400;
-    await webhook(
-      { event: "subscription.pending", payload: { subscription: { entity: { id: "sub_W", status: "pending", plan_id: "plan_S1", current_end: end2 } } } },
-      "evt_2"
-    );
-    billing = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json();
-    expect(billing.billing.paidUntil).toBe(new Date(end1 * 1000).toISOString());
-    expect(billing.billing.subscription.status).toBe("pending");
-
-    // Retry succeeds: extended.
-    await webhook(charged(end2, "pay_W2"), "evt_3");
-    billing = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json();
-    expect(billing.billing.paidUntil).toBe(new Date(end2 * 1000).toISOString());
-    expect(billing.payments).toHaveLength(2);
-
-    // An old event replayed late cannot move paid time backwards.
-    await webhook(charged(end1, "pay_W1"), "evt_4");
-    billing = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json();
-    expect(billing.billing.paidUntil).toBe(new Date(end2 * 1000).toISOString());
   });
 
-  it("switching plan while paid starts the new plan at period end and cancels the old subscription", async () => {
-    const starter = await makePlan("Starter", 49900, "plan_S1");
-    const pro = await makePlan("Pro", 99900, "plan_P1");
-    const c = await newClient();
-    rzResponses["POST /subscriptions"] = { id: "sub_1", status: "created", plan_id: "plan_S1" };
-    await app.inject({ method: "POST", url: "/api/v1/billing/subscribe", headers: c.headers, payload: { planId: starter.id } });
-    const end = Math.floor((Date.now() + 20 * DAY) / 1000);
-    rzResponses["GET /subscriptions/sub_1"] = { id: "sub_1", status: "active", plan_id: "plan_S1", current_end: end };
-    await app.inject({
-      method: "POST",
-      url: "/api/v1/billing/verify",
-      headers: c.headers,
-      payload: { razorpay_payment_id: "pay_1", razorpay_subscription_id: "sub_1", razorpay_signature: checkoutSig("pay_1", "sub_1") },
+  it("admin edits plan price, AI credits and days; grants a client extra AI credits", async () => {
+    const plan = await makePlan("Pro", 99900, { aiCredits: 500, periodDays: 30 });
+    const edited = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/admin/plans/${plan.id}`,
+      headers: admin,
+      payload: { pricePaise: 89900, aiCredits: -1, periodDays: 31 },
     });
+    expect(edited.json().plan).toMatchObject({ pricePaise: 89900, aiCredits: -1, periodDays: 31 });
+    expect((await app.inject({ method: "PATCH", url: `/api/v1/admin/plans/${plan.id}`, headers: admin, payload: { aiCredits: -5 } })).statusCode).toBe(400);
 
-    const same = await app.inject({ method: "POST", url: "/api/v1/billing/subscribe", headers: c.headers, payload: { planId: starter.id } });
-    expect(same.json().error.code).toBe("already_subscribed");
+    const starter = await makePlan("Starter", 49900, { aiCredits: 100 });
+    const c = await newClient();
+    await app.inject({ method: "PATCH", url: `/api/v1/admin/accounts/${c.accountId}`, headers: admin, payload: { planId: starter.id, aiBonusCredits: 50 } });
+    const credits = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json().aiCredits;
+    expect(credits).toMatchObject({ unlimited: false, limit: 150, planCredits: 100, bonusCredits: 50, used: 0, remaining: 150 });
+    const detail = (await app.inject({ method: "GET", url: `/api/v1/admin/accounts/${c.accountId}`, headers: admin })).json();
+    expect(detail.account.aiCredits).toMatchObject({ limit: 150 });
 
-    rzResponses["POST /subscriptions"] = { id: "sub_2", status: "created", plan_id: "plan_P1" };
-    const sw = (await app.inject({ method: "POST", url: "/api/v1/billing/subscribe", headers: c.headers, payload: { planId: pro.id } })).json();
-    expect(sw.startsAt).toBe(new Date(end * 1000).toISOString());
-    expect(calls.at(-1)!.body.start_at).toBe(end);
+    // A client cannot set its own AI provider or key: AI comes with the plan.
+    const own = await app.inject({ method: "PUT", url: "/api/v1/ai-settings", headers: c.headers, payload: { apiKey: "sk-mine" } });
+    expect(own.json().error.code).toBe("managed_by_admin");
+    const ai = (await app.inject({ method: "GET", url: "/api/v1/ai-settings", headers: c.headers })).json();
+    expect(ai).toMatchObject({ managedByAdmin: true, platform: { configured: false }, credits: { limit: 150 } });
 
-    rzResponses["GET /subscriptions/sub_2"] = { id: "sub_2", status: "authenticated", plan_id: "plan_P1", current_end: null };
-    rzResponses["POST /subscriptions/sub_1/cancel"] = { id: "sub_1", status: "cancelled", plan_id: "plan_S1" };
-    const v = (
-      await app.inject({
-        method: "POST",
-        url: "/api/v1/billing/verify",
-        headers: c.headers,
-        payload: { razorpay_payment_id: "pay_2", razorpay_subscription_id: "sub_2", razorpay_signature: checkoutSig("pay_2", "sub_2") },
-      })
-    ).json();
-    expect(v.billing).toMatchObject({ state: "active", plan: { name: "Pro" }, subscription: { id: "sub_2", status: "authenticated" } });
-    expect(v.billing.paidUntil).toBe(new Date(end * 1000).toISOString()); // paid time kept
-    expect(calls.some((x) => x.path === "/subscriptions/sub_1/cancel" && x.body.cancel_at_cycle_end === 0)).toBe(true);
+    // The admin sets the one provider every desk uses; the key is never returned.
+    const put = await app.inject({ method: "PUT", url: "/api/v1/admin/ai", headers: admin, payload: { apiKey: "xai-secret-1234", model: "grok-4.7" } });
+    expect(put.json().provider).toMatchObject({ apiKeySet: true, apiKeyLast4: "1234", model: "grok-4.7" });
+    expect(JSON.stringify(put.json())).not.toContain("xai-secret");
+    expect((await app.inject({ method: "GET", url: "/api/v1/ai-settings", headers: c.headers })).json().platform.configured).toBe(true);
+    expect((await app.inject({ method: "GET", url: "/api/v1/admin/ai", headers: c.headers })).statusCode).toBe(403);
+    const usage = (await app.inject({ method: "GET", url: "/api/v1/admin/ai/usage", headers: admin })).json();
+    expect(usage.daily).toHaveLength(30);
+    expect(usage.clients.find((x: any) => x.id === c.accountId)).toMatchObject({ limit: 150, used: 0 });
   });
 
   it("has no self sign-up or invite links: only the admin creates logins", async () => {
@@ -402,7 +380,7 @@ describe("SaaS: accounts, isolation, invites, billing, admin", () => {
     delete process.env["RAZORPAY_KEY_ID"];
     const billing = (await app.inject({ method: "GET", url: "/api/v1/billing", headers: c.headers })).json();
     expect(billing.razorpayEnabled).toBe(false);
-    const res = await app.inject({ method: "POST", url: "/api/v1/billing/subscribe", headers: c.headers, payload: { planId: "x" } });
+    const res = await app.inject({ method: "POST", url: "/api/v1/billing/order", headers: c.headers, payload: { planId: "x" } });
     expect(res.json().error.code).toBe("billing_not_configured");
   });
 });

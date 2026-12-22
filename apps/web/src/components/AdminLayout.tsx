@@ -1,4 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
+import { AgencyCredit, BrandLockup } from "./Brand.js";
 import { useRouter } from "../router.js";
 import { useTheme } from "../theme.js";
 import type { Me } from "../types.js";
@@ -11,6 +12,7 @@ const NAV: Array<{ href: string; label: string; icon: string; exact?: boolean }>
   { href: "/admin", label: "Overview", icon: "📈", exact: true },
   { href: "/admin/clients", label: "Clients", icon: "🏢" },
   { href: "/admin/plans", label: "Plans", icon: "🧾" },
+  { href: "/admin/ai", label: "AI & credits", icon: "🤖" },
   { href: "/admin/activity", label: "Activity", icon: "🕘" },
   { href: "/admin/account", label: "My account", icon: "🔐" },
 ];
@@ -60,14 +62,8 @@ export function AdminLayout({ me, onLogout, children }: { me: Me; onLogout: () =
   );
 
   const brand = (
-    <button type="button" className="flex items-center gap-2.5 text-left" onClick={() => navigate("/admin")}>
-      <span className="w-9 h-9 rounded-xl bg-violet-500 text-white flex items-center justify-center text-sm font-black shadow-sm">
-        LD
-      </span>
-      <span className="leading-tight">
-        <span className="block font-extrabold text-lg tracking-tight text-white">Lead Desk</span>
-        <span className="block text-[11px] font-bold uppercase tracking-[0.14em] text-violet-300">Admin console</span>
-      </span>
+    <button type="button" className="flex min-w-0 items-center text-left" onClick={() => navigate("/admin")} aria-label="Admin overview">
+      <BrandLockup size={36} tone="dark" subtitle="Admin console · Adsngrow" />
     </button>
   );
 
@@ -107,6 +103,8 @@ export function AdminLayout({ me, onLogout, children }: { me: Me; onLogout: () =
             <NavItem key={item.href} {...item} />
           ))}
         </nav>
+
+        <AgencyCredit tone="dark" className="-mb-2 px-1" />
 
         <div className="border-t border-white/10 pt-4 flex items-center justify-between gap-2">
           <div className="min-w-0">

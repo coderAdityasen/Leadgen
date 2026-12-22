@@ -35,6 +35,8 @@ function formatOutboundRow(row: OutboundQueueRow) {
     waMessageId: row.wa_message_id,
     createdAt: new Date(row.created_at).toISOString(),
     sentAt: row.sent_at ? new Date(row.sent_at).toISOString() : null,
+    /** Image sent with this message (its body is the caption); null = text only. */
+    mediaId: row.media_id ?? null,
   };
 }
 
@@ -401,6 +403,65 @@ export const outboundRoutes: FastifyPluginAsync = async (app) => {
       items: items.map(formatOutboundRow),
       nextCursor,
     });
+  });
+
+  // GET /outbound/counts — rows per status, for the tab badges
+  app.get("/outbound/counts", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const rows = (await app.db
+      .prepare("SELECT status, COUNT(*) AS n FROM outbound_queue WHERE status IN ('queued', 'needs_approval', 'needs_review', 'failed') GROUP BY status")
+      .all()) as Array<{ status: string; n: number }>;
+    const counts: Record<string, number> = { queued: 0, needs_approval: 0, needs_review: 0, failed: 0 };
+    for (const r of rows) counts[r.status] = Number(r.n);
+    return reply.code(200).send({ counts });
+  });
+
+  // POST /outbound/resend-all { status } — approve every message waiting for approval, or put
+  // every failed / needs-review message back in the queue, in one go. They still go out one by
+  // one under the desk's sending limits and spacing.
+  app.post("/outbound/resend-all", async (request, reply) => {
+    await requireOperatorSession(request, reply);
+    const status = (request.body as { status?: unknown } | undefined)?.status;
+    if (status !== "needs_approval" && status !== "needs_review" && status !== "failed") {
+      return reply.code(400).send({
+        error: { code: "validation", message: "status must be needs_approval, needs_review or failed.", details: {} },
+      });
+    }
+    const db = app.db;
+    const now = Date.now();
+    if (status === "needs_approval") {
+      const policy = await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as DeskPolicy;
+      const operator = await db.prepare("SELECT timezone FROM operator LIMIT 1").get() as { timezone: string } | undefined;
+      if (quietHoursCover(now, policy, operator?.timezone || "UTC")) {
+        return reply.code(409).send({
+          error: { code: "quiet_hours", message: "Cannot approve during quiet hours.", details: {} },
+        });
+      }
+    }
+    const result = await db.transaction(async () => {
+      // Leads marked do-not-message (or archived) are left alone and reported back.
+      const blocked = (await db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM outbound_queue q JOIN lead l ON l.id = q.lead_id
+           WHERE q.status = ? AND (l.do_not_message = 1 OR l.archived_at IS NOT NULL)`
+        )
+        .get(status)) as { n: number };
+      const eligible = `status = ? AND (lead_id IS NULL OR lead_id NOT IN (
+           SELECT id FROM lead WHERE do_not_message = 1 OR archived_at IS NOT NULL))`;
+      const info =
+        status === "needs_approval"
+          ? await db
+              .prepare(`UPDATE outbound_queue SET status = 'queued', earliest_due_at = ?, due_at = ? WHERE ${eligible}`)
+              .run(now, now, status)
+          : await db
+              .prepare(
+                `UPDATE outbound_queue SET status = 'queued', due_at = ?, attempt_count = 0, claim_token_hash = NULL,
+                   ack_token_hash = NULL, claimed_by_device_id = NULL WHERE ${eligible}`
+              )
+              .run(now, status);
+      return { requeued: info.changes, skipped: Number(blocked.n) };
+    });
+    return reply.code(200).send(result);
   });
 
   // POST /outbound/:id/approve

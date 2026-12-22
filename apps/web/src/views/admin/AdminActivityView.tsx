@@ -86,7 +86,7 @@ export function AdminActivityView() {
   );
 
   return (
-    <div className="view-container animate-fade-in space-y-6">
+    <div className="view-container page-fill animate-fade-in space-y-6">
       <div className="view-header">
         <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white m-0">Activity</h1>
         <p className="text-base text-slate-500 dark:text-slate-400 mt-1">
@@ -119,7 +119,7 @@ export function AdminActivityView() {
       ) : visible.length === 0 ? (
         <div className="empty-state">No activity yet.</div>
       ) : (
-        <div className="table-responsive">
+        <div className="table-responsive page-scroll crm-scroll">
           <table className="table">
             <thead>
               <tr>

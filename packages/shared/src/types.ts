@@ -68,6 +68,12 @@ export interface ChatSummary {
   picUrl: string | null;
 }
 
+/** An image sent with a message; the message body becomes its caption. */
+export type SendMedia = { dataUrl: string; mime: string; filename: string };
+
+/** What the worker asks the page to send. `media` absent = a plain text message. */
+export type SendTextPayload = { outboundId: string; toJid: string; body: string; media?: SendMedia };
+
 export type SendResult =
   | { ok: true; waMessageId: string; toJid: string }
   | { ok: false; outcome: "failed" | "uncertain"; errorClass: string; detail: string };
@@ -83,7 +89,7 @@ export type PageToContent =
 
 export type ContentToPage =
   | { source: "leaddesk-content"; version: 1; type: "leaddesk.command.ping"; requestId: string }
-  | { source: "leaddesk-content"; version: 1; type: "leaddesk.command.sendText"; requestId: string; payload: { outboundId: string; toJid: string; body: string } }
+  | { source: "leaddesk-content"; version: 1; type: "leaddesk.command.sendText"; requestId: string; payload: SendTextPayload }
   | { source: "leaddesk-content"; version: 1; type: "leaddesk.command.openChat"; requestId: string; payload: { jid: string } };
 
 // --- Content <-> Service worker (chrome.runtime) ---
@@ -94,7 +100,7 @@ export type ExtMessage =
   | { channel: "leaddesk"; type: "leaddesk.tab.sendResult"; requestId: string; payload: SendResult }
   | { channel: "leaddesk"; type: "leaddesk.tab.auth"; payload: AuthState }
   | { channel: "leaddesk"; type: "leaddesk.worker.assign"; payload: { role: "sender" | "standby" } }
-  | { channel: "leaddesk"; type: "leaddesk.worker.sendText"; requestId: string; payload: { outboundId: string; toJid: string; body: string } }
+  | { channel: "leaddesk"; type: "leaddesk.worker.sendText"; requestId: string; payload: SendTextPayload }
   | { channel: "leaddesk"; type: "leaddesk.crm.request"; payload: CrmRequest }
   | { channel: "leaddesk"; type: "leaddesk.crm.status" }
   | { channel: "leaddesk"; type: "leaddesk.crm.pairingChanged" };

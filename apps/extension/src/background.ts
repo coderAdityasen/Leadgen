@@ -7,6 +7,7 @@ import {
 } from "./tabElection.js";
 import {
   type OutboxRecord,
+  type SendMedia,
   classifyChatKind,
   toInboundWire,
   type InboundObserved,
@@ -597,6 +598,8 @@ async function checkAndClaimOnce() {
       toE164: string | null;
       body: string;
       needsResolve: boolean;
+      /** Present when the message is an image with the body as its caption. */
+      media?: { id: string; mime: string; filename: string; size: number };
     };
 
     const senderTabId = currentSenderTabId;
@@ -639,6 +642,18 @@ async function checkAndClaimOnce() {
       return;
     }
 
+    // An image step: fetch the picture before anything is sent. A failure here is safe to
+    // retry, because WhatsApp has not been asked to send yet.
+    let media: SendMedia | undefined;
+    if (item.media) {
+      const fetched = await fetchMediaDataUrl(item.media.id);
+      if (!fetched.ok) {
+        await postFail(item.outboundId, item.claimToken, fetched.errorClass, fetched.transient, fetched.detail);
+        return;
+      }
+      media = { dataUrl: fetched.dataUrl, mime: fetched.mime, filename: item.media.filename || "image" };
+    }
+
     // Write durable sending record before bridge call
     const record: OutboxRecord = {
       outboundId: item.outboundId,
@@ -664,6 +679,7 @@ async function checkAndClaimOnce() {
           outboundId: item.outboundId,
           toJid,
           body: item.body,
+          ...(media ? { media } : {}),
         },
       });
     } catch {
@@ -689,6 +705,47 @@ async function checkAndClaimOnce() {
   } catch {
     // Network blip
   }
+}
+
+const MEDIA_MAX_BYTES = 5 * 1024 * 1024;
+const MEDIA_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+/** Download a step's image with the device token and turn it into a data URL for wa-js. */
+async function fetchMediaDataUrl(
+  mediaId: string,
+): Promise<
+  | { ok: true; dataUrl: string; mime: string }
+  | { ok: false; errorClass: string; transient: boolean; detail: string }
+> {
+  if (!SAFE_ID.test(mediaId)) {
+    return { ok: false, errorClass: "media_missing", transient: false, detail: "Invalid image id" };
+  }
+  let res: Response;
+  try {
+    res = await fetch(`${state.serverUrl}/api/v1/extension/media/${encodeURIComponent(mediaId)}`, {
+      headers: { Authorization: `Bearer ${state.deviceToken}` },
+      signal: AbortSignal.timeout(30_000),
+    });
+  } catch {
+    return { ok: false, errorClass: "media_fetch_failed", transient: true, detail: "Could not download the image" };
+  }
+  if (res.status === 404) {
+    return { ok: false, errorClass: "media_missing", transient: false, detail: "The image was deleted" };
+  }
+  if (!res.ok) {
+    return { ok: false, errorClass: "media_fetch_failed", transient: true, detail: `Image download failed (HTTP ${res.status})` };
+  }
+  const mime = (res.headers.get("content-type") || "").split(";")[0]!.trim().toLowerCase();
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  if (!MEDIA_TYPES.has(mime) || bytes.length === 0 || bytes.length > MEDIA_MAX_BYTES) {
+    return { ok: false, errorClass: "media_invalid", transient: false, detail: "The image is not a JPEG, PNG or WebP up to 5 MB" };
+  }
+  let binary = "";
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + CHUNK));
+  }
+  return { ok: true, dataUrl: `data:${mime};base64,${btoa(binary)}`, mime };
 }
 
 function resolveOnTab(
@@ -1111,6 +1168,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         deviceLabel: state.deviceLabel,
         senderTabId: currentSenderTabId,
         hasEligibleTab: computeHasEligibleTab(tabs.values(), Date.now()),
+        whatsapp: whatsappStateForPopup(Date.now()),
       });
       break;
     }
@@ -1189,3 +1247,18 @@ configLoaded
     startLoops();
   })
   .catch((err) => console.warn("[Lead Desk] Init error:", err));
+
+/**
+ * What the popup shows about WhatsApp Web: no tab open, still loading, waiting for the QR
+ * code to be scanned (logged out), or ready to send.
+ */
+function whatsappStateForPopup(now: number): "none" | "loading" | "logged_out" | "ready" {
+  if (computeHasEligibleTab(tabs.values(), now)) return "ready";
+  let seen: "none" | "loading" | "logged_out" = "none";
+  for (const tab of tabs.values()) {
+    if (!tab.href?.startsWith("https://web.whatsapp.com/") || now - tab.lastSeenAt > 15_000) continue;
+    if (tab.ready && !tab.authenticated) return "logged_out";
+    seen = "loading";
+  }
+  return seen;
+}

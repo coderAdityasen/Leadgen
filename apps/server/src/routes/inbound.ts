@@ -11,6 +11,8 @@ import {
   buildUserPrompt,
   completeReply,
 } from "../ai.js";
+import { creditStatus, effectiveAi, recordAiUsage, type EffectiveAi } from "../aiCredits.js";
+import { currentAccountId } from "../tenancy.js";
 
 const DIRECT_SUFFIXES = ["@c.us", "@s.whatsapp.net", "@lid"];
 const isDirectWid = (wid: string) => DIRECT_SUFFIXES.some((suffix) => wid.endsWith(suffix));
@@ -58,6 +60,13 @@ function checkRateLimit(deviceId: string, now: number): boolean {
 }
 
 export const inboundRoutes: FastifyPluginAsync = async (app) => {
+  /** False when this desk runs on the platform AI key and its monthly credits are used up. */
+  async function aiCreditsLeft(desk: AiSettingsRow | undefined, tz: string): Promise<boolean> {
+    if (desk?.api_key_ciphertext && desk.api_key_nonce) return true; // the desk's own key
+    const credits = await creditStatus(app.control, currentAccountId(), tz);
+    return credits.unlimited || (credits.remaining ?? 0) > 0;
+  }
+
   // POST /extension/inbound
   app.post("/extension/inbound", async (request, reply) => {
     const device = await requireExtensionDevice(request, reply);
@@ -392,6 +401,9 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       skipReason = "quiet_hours";
     } else if (process.env["LEAD_DESK_AI_ENABLED"] === "false") {
       skipReason = "killed";
+    } else if (!(await aiCreditsLeft(aiSettings, tz))) {
+      // The plan's AI replies for this month are used up (platform key only).
+      skipReason = "ai_credits_exhausted";
     } else {
       // Check hourly AI cap (default 30)
       const hourUtc = new Date(now).toISOString().slice(0, 13);
@@ -521,7 +533,8 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
       triggeringBody: textBody,
     });
 
-    if (!aiSettings?.api_key_ciphertext || !aiSettings?.api_key_nonce) {
+    const ai: EffectiveAi = await effectiveAi(app.control, aiSettings);
+    if (!ai.ciphertext || !ai.nonce) {
       await db.prepare("UPDATE message_log SET ai_state = 'failed', ai_reason = 'ai_error' WHERE id = ?").run(
         msgId
       );
@@ -538,7 +551,7 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
 
     let apiKey: string;
     try {
-      apiKey = decryptApiKey(aiSettings.api_key_ciphertext, aiSettings.api_key_nonce);
+      apiKey = decryptApiKey(ai.ciphertext, ai.nonce);
     } catch {
       await db.prepare("UPDATE message_log SET ai_state = 'failed', ai_reason = 'ai_error' WHERE id = ?").run(
         msgId
@@ -558,15 +571,21 @@ export const inboundRoutes: FastifyPluginAsync = async (app) => {
     try {
       const result = await completeReply(
         {
-          providerBaseUrl: aiSettings.provider_base_url,
-          model: aiSettings.model,
-          maxCompletionTokens: aiSettings.max_completion_tokens,
-          systemInstructions: aiSettings.system_instructions,
+          providerBaseUrl: ai.providerBaseUrl,
+          model: ai.model,
+          maxCompletionTokens: ai.maxCompletionTokens,
+          systemInstructions: aiSettings!.system_instructions,
         },
         apiKey,
         userPrompt,
         leadId
       );
+      // The provider answered: one AI reply used (a credit when it ran on the platform's key).
+      try {
+        await recordAiUsage(app.control, currentAccountId(), tz, ai.source === "platform");
+      } catch (err) {
+        request.log.error({ err }, "desk.ai.usage_record_failed");
+      }
 
       const draftText = result.text.trim();
 

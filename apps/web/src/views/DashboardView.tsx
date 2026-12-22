@@ -3,6 +3,7 @@ import { apiRequest } from "../api.js";
 import { followUpLabel } from "../followUp.js";
 import { useRouter } from "../router.js";
 import { ServicesModal } from "../components/ServicesModal.js";
+import { LeadAnalytics } from "../components/LeadAnalytics.js";
 
 interface StatusOverview {
   ok: boolean;
@@ -41,6 +42,8 @@ interface StatusOverview {
   };
   ai: {
     keySet: boolean;
+    source?: "own" | "platform";
+    model?: string;
     consecutiveFailures: number;
   };
   killSwitch: {
@@ -72,7 +75,15 @@ function FollowUpsPanel({ onOpen }: { onOpen: (to: string) => void }) {
       clearInterval(t);
     };
   }, []);
-  if (!data) return null;
+  if (!data) {
+    // Same frame as the loaded panel, so nothing below jumps when the list arrives.
+    return (
+      <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3" aria-busy="true">
+        <span className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">Follow-ups today</span>
+        <div className="h-5 w-2/3 rounded bg-slate-100 dark:bg-slate-800 animate-pulse" />
+      </div>
+    );
+  }
   const due = data.counts.overdue + data.counts.today;
   return (
     <div className="bg-white dark:bg-slate-900 rounded-2xl p-5 border border-slate-200 dark:border-slate-800 shadow-sm space-y-3">
@@ -150,7 +161,7 @@ export function DashboardView() {
             </span>
           </div>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-1.5 mb-0 leading-relaxed">
-            WhatsApp integration, outbound queue approvals, Grok AI assistant, and drip nurture sequences.
+            WhatsApp integration, outbound queue approvals, AI replies and drip nurture sequences.
           </p>
         </div>
 
@@ -229,13 +240,13 @@ export function DashboardView() {
             </div>
           </div>
 
-          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-between items-center text-xs">
-            <span className="text-slate-500 dark:text-slate-400">
-              Heartbeat: {status?.sender?.heartbeatAgeSeconds ?? "—"}s
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex justify-between items-center gap-2 text-xs">
+            <span className="text-slate-500 dark:text-slate-400 whitespace-nowrap">
+              Heartbeat: {status?.sender ? `${status.sender.heartbeatAgeSeconds}s ago` : "—"}
             </span>
             <button
               onClick={() => navigate("/connection")}
-              className="text-indigo-600 dark:text-indigo-400 hover:underline font-bold text-xs transition-colors"
+              className="text-indigo-600 dark:text-indigo-400 hover:underline font-bold text-xs transition-colors whitespace-nowrap"
             >
               Connection Settings →
             </button>
@@ -248,7 +259,9 @@ export function DashboardView() {
             <span className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
               AI Assistant
             </span>
-            <span className="text-xs text-slate-400 dark:text-slate-500 font-medium">Grok-4.7</span>
+            <span className="text-xs text-slate-400 dark:text-slate-500 font-medium truncate max-w-[45%]">
+              {status?.ai.model ?? ""}
+            </span>
           </div>
 
           <div className="my-4 flex items-center gap-3">
@@ -259,7 +272,7 @@ export function DashboardView() {
             />
             <div>
               <div className="text-lg font-bold text-slate-900 dark:text-white">
-                {status?.ai.keySet ? "Grok-4.7 Ready" : "Key Required"}
+                {status?.ai.keySet ? "AI Ready" : status?.ai.source === "platform" ? "Not set up yet" : "Key Required"}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
                 This Hour: {status?.caps.aiThisHour ?? 0} / {status?.caps.aiHourlyCap ?? 30} calls
@@ -394,6 +407,8 @@ export function DashboardView() {
       )}
 
       <FollowUpsPanel onOpen={navigate} />
+
+      <LeadAnalytics onOpen={navigate} />
 
       {/* Core Features Hub */}
       <div>

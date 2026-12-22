@@ -35,6 +35,8 @@ interface StatusData {
   };
   ai: {
     keySet: boolean;
+    source?: "own" | "platform";
+    model?: string;
     lastSuccessAt: string | null;
     lastFailureAt: string | null;
     consecutiveFailures: number;
@@ -182,12 +184,16 @@ export function ServicesModal({ isOpen, onClose }: { isOpen: boolean; onClose: (
                   />
                   <div>
                     <h3 className="text-sm font-bold text-slate-900 dark:text-white m-0">
-                      SpaceXSI Grok-4.7 Engine
+                      AI replies{status?.ai.model ? ` · ${status.ai.model}` : ""}
                     </h3>
                     <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                       Key:{" "}
                       <strong className={status?.ai.keySet ? "text-emerald-600 dark:text-emerald-400" : "text-slate-500"}>
-                        {status?.ai.keySet ? "Configured (AES-256-GCM)" : "None"}
+                        {status?.ai.keySet
+                          ? status.ai.source === "platform"
+                            ? "Included in your plan"
+                            : "Your own key (encrypted)"
+                          : "Not set up"}
                       </strong>
                       {" · "}Usage:{" "}
                       <strong className="text-slate-800 dark:text-slate-200">

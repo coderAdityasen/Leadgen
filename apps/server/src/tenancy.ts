@@ -37,6 +37,7 @@ export interface AccountRow {
   rz_subscription_id: string | null;
   rz_subscription_status: string | null;
   rz_pending_subscription_id: string | null;
+  ai_bonus_credits?: number;
   notes: string;
   created_at: number;
   updated_at: number;

@@ -26,6 +26,8 @@ export interface PlanRow {
   currency: string;
   features_json: string;
   razorpay_plan_id: string | null;
+  ai_credits: number;
+  period_days: number;
   active: number;
   position: number;
   created_at: number;
@@ -37,9 +39,23 @@ export interface PaymentRow {
   account_id: string;
   rz_payment_id: string;
   rz_subscription_id: string | null;
+  rz_order_id?: string | null;
+  plan_id?: string | null;
   amount_paise: number;
   status: string;
   paid_at: number;
+}
+
+export interface BillingOrderRow {
+  id: string;
+  account_id: string;
+  plan_id: string;
+  amount_paise: number;
+  period_days: number;
+  status: "created" | "paid";
+  rz_payment_id: string | null;
+  created_at: number;
+  paid_at: number | null;
 }
 
 export function billingState(account: AccountRow, now = Date.now()): { state: BillingState; canSend: boolean; graceEndsAt: number | null } {
@@ -75,6 +91,8 @@ export function formatPlan(row: PlanRow, includeRazorpay = false) {
     pricePaise: row.price_paise,
     currency: row.currency as "INR",
     features,
+    aiCredits: Number(row.ai_credits ?? 0),
+    periodDays: Number(row.period_days ?? 30) || 30,
     active: Boolean(row.active),
     position: row.position,
     razorpayPlanId: includeRazorpay ? row.razorpay_plan_id : null,
@@ -101,7 +119,9 @@ export async function billingSummary(control: Db, account: AccountRow, now = Dat
     canSend,
     paidUntil: iso(account.paid_until),
     graceEndsAt: iso(graceEndsAt),
-    plan: plan ? { id: plan.id, name: plan.name, pricePaise: plan.price_paise } : null,
+    plan: plan
+      ? { id: plan.id, name: plan.name, pricePaise: plan.price_paise, periodDays: Number(plan.period_days ?? 30) || 30, aiCredits: Number(plan.ai_credits ?? 0) }
+      : null,
     subscription: account.rz_subscription_id
       ? { id: account.rz_subscription_id, status: account.rz_subscription_status ?? "unknown" }
       : null,
@@ -203,6 +223,81 @@ export function cancelRazorpaySubscription(id: string, atCycleEnd: boolean) {
   return rz<RzSubscription>("POST", `/subscriptions/${encodeURIComponent(id)}/cancel`, {
     cancel_at_cycle_end: atCycleEnd ? 1 : 0,
   });
+}
+
+// ---------- one-time monthly payments (Razorpay Orders; no auto-pay) ----------
+
+export interface RzOrder {
+  id: string;
+  amount: number;
+  currency: string;
+  status: string;
+  notes?: Record<string, string> | unknown[];
+}
+
+export function createRazorpayOrder(input: { amountPaise: number; accountId: string; planId: string; receipt: string }) {
+  return rz<RzOrder>("POST", "/orders", {
+    amount: input.amountPaise,
+    currency: "INR",
+    receipt: input.receipt.slice(0, 40),
+    notes: { account_id: input.accountId, plan_id: input.planId },
+  });
+}
+
+/** Checkout handler signature for orders: HMAC(order_id|payment_id). */
+export function verifyOrderSignature(orderId: string, paymentId: string, signature: string): boolean {
+  const cfg = razorpayConfig();
+  if (!cfg) return false;
+  return sameHex(hmacHex(cfg.keySecret, `${orderId}|${paymentId}`), signature);
+}
+
+/**
+ * Mark an order paid and add its period to the account: paid_until moves to
+ * max(now, paid_until) + period_days, and the plan paid for becomes the account's plan.
+ * Idempotent: the order flips from 'created' to 'paid' once, so the checkout handler and the
+ * webhook (or a replayed webhook) never add the month twice.
+ */
+export async function applyOrderPaid(
+  control: Db,
+  input: { orderId: string; paymentId: string; amountPaise?: number | null; paidAtMs?: number | null },
+  now = Date.now()
+): Promise<{ applied: boolean; accountId: string | null }> {
+  const order = (await control.prepare("SELECT * FROM billing_order WHERE id = ?").get(input.orderId)) as BillingOrderRow | undefined;
+  if (!order) return { applied: false, accountId: null };
+  if (input.amountPaise != null && input.amountPaise < order.amount_paise) return { applied: false, accountId: order.account_id };
+  let applied = false;
+  await control.transaction(async () => {
+    const flip = await control
+      .prepare("UPDATE billing_order SET status = 'paid', rz_payment_id = ?, paid_at = ? WHERE id = ? AND status = 'created'")
+      .run(input.paymentId, now, order.id);
+    if (flip.changes !== 1) return;
+    applied = true;
+    const account = (await control.prepare("SELECT paid_until FROM account WHERE id = ?").get(order.account_id)) as
+      | { paid_until: number | null }
+      | undefined;
+    const base = Math.max(account?.paid_until ?? 0, now);
+    const paidUntil = base + order.period_days * DAY_MS;
+    const planExists = await control.prepare("SELECT 1 FROM plan WHERE id = ?").get(order.plan_id);
+    await control
+      .prepare("UPDATE account SET paid_until = ?, plan_id = COALESCE(?, plan_id), updated_at = ? WHERE id = ?")
+      .run(paidUntil, planExists ? order.plan_id : null, now, order.account_id);
+    await control
+      .prepare(
+        `INSERT OR IGNORE INTO payment (id, account_id, rz_payment_id, rz_subscription_id, rz_order_id, plan_id, amount_paise, status, paid_at, created_at)
+         VALUES (?, ?, ?, NULL, ?, ?, ?, 'captured', ?, ?)`
+      )
+      .run(
+        `pay_${order.id}`,
+        order.account_id,
+        input.paymentId,
+        order.id,
+        order.plan_id,
+        input.amountPaise ?? order.amount_paise,
+        input.paidAtMs && input.paidAtMs > 0 ? input.paidAtMs : now,
+        now
+      );
+  });
+  return { applied, accountId: order.account_id };
 }
 
 function hmacHex(secret: string, data: string | Buffer): string {

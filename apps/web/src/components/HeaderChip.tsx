@@ -43,7 +43,7 @@ export function useConnectionStatus(enabled = true): ConnectionStatus {
   return status;
 }
 
-export function HeaderChip({ status }: { status: ConnectionStatus }) {
+export function HeaderChip({ status, compact = false }: { status: ConnectionStatus; compact?: boolean }) {
 
   const labelMap: Record<ConnectionStatus, string> = {
     sender: "Sender Active",
@@ -90,12 +90,15 @@ export function HeaderChip({ status }: { status: ConnectionStatus }) {
 
   return (
     <div
-      className={`inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-semibold border transition-all ${current.bg} ${current.border} ${current.text}`}
+      className={`inline-flex shrink-0 items-center gap-2 rounded-full text-xs font-semibold whitespace-nowrap border transition-all ${
+        compact ? "p-2 sm:px-3 sm:py-1" : "px-3 py-1"
+      } ${current.bg} ${current.border} ${current.text}`}
       role="status"
       aria-label={`Connection state: ${labelMap[status]}`}
+      title={labelMap[status]}
     >
       <span className={`w-2 h-2 rounded-full ${current.dot}`} />
-      <span>{labelMap[status]}</span>
+      <span className={compact ? "hidden sm:inline" : undefined}>{labelMap[status]}</span>
     </div>
   );
 }

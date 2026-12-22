@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api.js";
 import { generateUlid } from "@leaddesk/shared";
 import { Link } from "../router.js";
@@ -22,11 +22,135 @@ interface SequenceSummary {
   updatedAt: string;
 }
 
+/** An image sent with a step; the step's text becomes its caption. */
+interface StepMedia {
+  id: string;
+  mime: string;
+  size: number;
+  filename: string;
+  url: string;
+}
+
 interface SequenceStep {
   id?: string;
   position: number;
   delaySeconds: number;
   body: string;
+  mediaId?: string | null;
+  media?: StepMedia | null;
+}
+
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
+
+function readAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(new Error("Could not read the file."));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** Upload one image for a step. Checks type and size here first so the user hears at once. */
+async function uploadStepImage(file: File): Promise<StepMedia> {
+  if (!IMAGE_TYPES.includes(file.type)) throw new Error("Choose a JPEG, PNG or WebP image.");
+  if (file.size > IMAGE_MAX_BYTES) throw new Error("Images can be at most 5 MB. Resize or compress it and try again.");
+  const dataBase64 = await readAsDataUrl(file);
+  return apiRequest<StepMedia>("/api/v1/media", {
+    method: "POST",
+    body: JSON.stringify({ filename: file.name, dataBase64 }),
+  });
+}
+
+function formatBytes(n: number): string {
+  if (n >= 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${Math.max(1, Math.round(n / 1024))} KB`;
+}
+
+/** "Add image" control of a step: pick, upload, preview, replace, remove. */
+function StepImagePicker({ media, onChange }: { media: StepMedia | null | undefined; onChange: (m: StepMedia | null) => void }) {
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const pick = async (file: File | undefined) => {
+    if (!file) return;
+    setError(null);
+    setUploading(true);
+    try {
+      onChange(await uploadStepImage(file));
+    } catch (err: unknown) {
+      setError((err as { message?: string }).message || "Upload failed. Try again.");
+    } finally {
+      setUploading(false);
+      if (inputRef.current) inputRef.current.value = "";
+    }
+  };
+
+  return (
+    <div>
+      <input
+        ref={inputRef}
+        type="file"
+        accept={IMAGE_TYPES.join(",")}
+        className="hidden"
+        onChange={(e) => void pick(e.target.files?.[0])}
+      />
+      {media ? (
+        <div className="flex items-center gap-3 p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60">
+          <img
+            src={media.url}
+            alt=""
+            className="w-16 h-16 rounded-lg object-cover border border-slate-200 dark:border-slate-700 bg-white shrink-0"
+          />
+          <div className="min-w-0 flex-1">
+            <div className="text-sm font-semibold text-slate-800 dark:text-slate-100 truncate" title={media.filename}>
+              {media.filename}
+            </div>
+            <div className="text-xs text-slate-500 dark:text-slate-400">
+              {formatBytes(media.size)} · sent with the text below as its caption
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => inputRef.current?.click()}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold border border-slate-200 dark:border-slate-600 bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600 disabled:opacity-50"
+            >
+              {uploading ? "Uploading…" : "Replace"}
+            </button>
+            <button
+              type="button"
+              disabled={uploading}
+              onClick={() => onChange(null)}
+              className="px-2.5 py-1 rounded-lg text-xs font-semibold text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 disabled:opacity-50"
+            >
+              Remove
+            </button>
+          </div>
+        </div>
+      ) : (
+        <button
+          type="button"
+          disabled={uploading}
+          onClick={() => inputRef.current?.click()}
+          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold border border-dashed border-slate-300 dark:border-slate-600 text-slate-600 dark:text-slate-300 hover:border-emerald-500 hover:text-emerald-700 dark:hover:text-emerald-400 disabled:opacity-50"
+        >
+          {uploading ? (
+            <>
+              <span className="w-3 h-3 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+              Uploading image…
+            </>
+          ) : (
+            <>🖼️ Add image (JPEG, PNG or WebP, up to 5 MB)</>
+          )}
+        </button>
+      )}
+      {error && <div className="mt-1.5 text-xs text-red-600 dark:text-red-400">{error}</div>}
+    </div>
+  );
 }
 
 interface SequenceDetail {
@@ -352,6 +476,7 @@ export function SequencesView() {
         steps: stepsDraft.map((s) => ({
           delaySeconds: Number(s.delaySeconds) || 0,
           body: s.body,
+          mediaId: s.media?.id ?? null,
         })),
       };
       const updated = await apiRequest<SequenceDetail>(
@@ -427,7 +552,7 @@ export function SequencesView() {
   });
 
   return (
-    <div className="view-container animate-fade-in space-y-6">
+    <div className="view-container page-fill animate-fade-in space-y-6">
       {/* Top Header Banner */}
       <div className="bg-white dark:bg-slate-900 rounded-2xl p-7 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-5 transition-colors">
         <div>
@@ -468,9 +593,10 @@ export function SequencesView() {
       {error && <div className="error-banner">{error}</div>}
 
       {/* Main 2-Column Interface */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+      {/* Desktop: the list and the builder scroll on their own under the fixed header. */}
+      <div className="page-cols grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         {/* Left Column: Sequences Explorer (4 Cols) */}
-        <div className="lg:col-span-4 space-y-4">
+        <div className="page-col crm-scroll lg:col-span-4 space-y-4">
           <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm p-5 space-y-3.5 transition-colors">
             <div className="flex items-center justify-between">
               <h2 className="text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider m-0">
@@ -501,7 +627,7 @@ export function SequencesView() {
                 No sequences found. Create your first sequence above.
               </div>
             ) : (
-              <div className="space-y-2.5 max-h-[600px] overflow-y-auto pr-1">
+              <div className="space-y-2.5 max-h-[600px] overflow-y-auto pr-1 lg:max-h-none lg:overflow-visible">
                 {filteredSequences.map((s) => {
                   const isSelected = selectedSeqId === s.id;
                   return (
@@ -574,34 +700,34 @@ export function SequencesView() {
         </div>
 
         {/* Right Column: Workflow Builder & Simulator (8 Cols) */}
-        <div className="lg:col-span-8 space-y-5">
+        <div className="page-col crm-scroll lg:col-span-8 space-y-5">
           {selectedSeq ? (
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden transition-colors">
               {/* Sequence Header Bar */}
-              <div className="p-6 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-2.5">
-                    <h2 className="text-xl font-bold text-slate-900 dark:text-white m-0 tracking-tight">
+              <div className="p-6 border-b border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900 flex flex-col xl:flex-row xl:items-start justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1">
+                    <h2 className="min-w-0 break-words text-xl font-bold text-slate-900 dark:text-white m-0 tracking-tight" title={selectedSeq.name}>
                       {selectedSeq.name}
                     </h2>
                     {selectedSeq.enabled ? (
-                      <span className="badge badge-success text-xs">Active Flow</span>
+                      <span className="badge badge-success shrink-0 whitespace-nowrap text-xs">Active</span>
                     ) : (
-                      <span className="badge badge-standby text-xs">Disabled</span>
+                      <span className="badge badge-standby shrink-0 whitespace-nowrap text-xs">Disabled</span>
                     )}
                   </div>
-                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono">
-                    ID: {selectedSeq.id} · {stepsDraft.length} of 10 maximum steps configured
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    {stepsDraft.length} of 10 steps · <span className="font-mono">{selectedSeq.id}</span>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2.5">
+                <div className="flex shrink-0 flex-wrap items-center gap-2.5">
                   {/* View Mode Toggle: Builder vs Simulator */}
                   <div className="flex items-center bg-slate-200 dark:bg-slate-800 p-1 rounded-xl border border-slate-300 dark:border-slate-700 text-xs">
                     <button
                       type="button"
                       onClick={() => setViewMode("builder")}
-                      className={`px-3.5 py-1.5 rounded-lg font-bold transition-all ${
+                      className={`whitespace-nowrap px-3.5 py-1.5 rounded-lg font-bold transition-all ${
                         viewMode === "builder"
                           ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs"
                           : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
@@ -612,7 +738,7 @@ export function SequencesView() {
                     <button
                       type="button"
                       onClick={() => setViewMode("simulator")}
-                      className={`px-3.5 py-1.5 rounded-lg font-bold transition-all ${
+                      className={`whitespace-nowrap px-3.5 py-1.5 rounded-lg font-bold transition-all ${
                         viewMode === "simulator"
                           ? "bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs"
                           : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
@@ -624,9 +750,10 @@ export function SequencesView() {
 
                   <button
                     onClick={() => handleDeleteSequence(selectedSeq.id)}
-                    className="px-3 py-1.5 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg border border-transparent hover:border-red-200 dark:hover:border-red-900 transition-colors font-semibold"
+                    type="button"
+                    className="whitespace-nowrap px-3 py-1.5 text-xs text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950/40 rounded-lg border border-transparent hover:border-red-200 dark:hover:border-red-900 transition-colors font-semibold"
                   >
-                    Delete Flow
+                    Delete flow
                   </button>
                 </div>
               </div>
@@ -810,8 +937,14 @@ export function SequencesView() {
                             className="w-full p-3.5 border rounded-xl text-sm font-mono outline-none focus:border-emerald-500 focus:ring-1 focus:ring-emerald-500 bg-white dark:bg-slate-800 border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white leading-relaxed"
                           />
                           <div className="flex justify-between items-center text-xs text-slate-500 dark:text-slate-400 mt-1.5">
-                            <span>Plain text only · Plain line breaks supported</span>
+                            <span>{step.media ? "Image caption · Plain line breaks supported" : "Plain text · Plain line breaks supported"}</span>
                             <span>{step.body.length} characters</span>
+                          </div>
+                          <div className="mt-3">
+                            <StepImagePicker
+                              media={step.media}
+                              onChange={(m) => handleStepChange(idx, { media: m, mediaId: m?.id ?? null })}
+                            />
                           </div>
                           {fillIns(step.body).length > 0 && (
                             <div className="mt-2 p-2.5 rounded-lg text-xs border border-amber-300 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300">
@@ -827,7 +960,10 @@ export function SequencesView() {
                           </span>
                           <div className="flex justify-end">
                             <div className="max-w-[85%] rounded-2xl rounded-tr-none px-4 py-2.5 bg-[#DCF8C6] dark:bg-[#005c4b] border border-[#c3e8ad] dark:border-[#025142] text-sm text-slate-900 dark:text-slate-100 shadow-xs relative">
-                              <div className="whitespace-pre-wrap font-sans text-sm leading-relaxed">
+                              {step.media && (
+                                <img src={step.media.url} alt="" className="block -mx-2 -mt-1 mb-2 max-h-64 w-[calc(100%+1rem)] rounded-xl object-cover" />
+                              )}
+                              <div className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed">
                                 {step.body || <span className="text-slate-400 italic">Empty message text...</span>}
                               </div>
                               <div className="flex items-center justify-end gap-1.5 text-xs text-slate-500 dark:text-slate-300 mt-1">
@@ -942,7 +1078,10 @@ export function SequencesView() {
                                 <div className="text-[10px] font-bold text-emerald-800 dark:text-emerald-300 mb-0.5">
                                   Step {idx + 1}
                                 </div>
-                                <div className="whitespace-pre-wrap font-sans text-sm leading-relaxed">
+                                {st.media && (
+                                  <img src={st.media.url} alt="" className="block -mx-2 mb-2 max-h-56 w-[calc(100%+1rem)] rounded-xl object-cover" />
+                                )}
+                                <div className="whitespace-pre-wrap break-words font-sans text-sm leading-relaxed">
                                   {st.body || <span className="text-slate-400 italic">No message text</span>}
                                 </div>
                                 <div className="flex items-center justify-end gap-1.5 text-[10px] text-slate-500 dark:text-slate-300 mt-1">
@@ -1147,7 +1286,7 @@ export function SequencesView() {
       {/* New Sequence Modal */}
       {showCreateModal && (
         <div className="modal-backdrop fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-fade-in">
-          <div className="modal-content bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full max-w-lg p-7 animate-scale-in space-y-5">
+          <div className="modal-content max-h-[92vh] overflow-y-auto bg-white dark:bg-slate-900 rounded-3xl shadow-2xl border border-slate-200 dark:border-slate-800 w-full max-w-lg p-7 animate-scale-in space-y-5">
             <div className="flex items-center justify-between pb-4 border-b border-slate-200 dark:border-slate-800">
               <div className="flex items-center gap-2.5">
                 <span className="w-8 h-8 rounded-xl bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-400 flex items-center justify-center text-base font-bold">

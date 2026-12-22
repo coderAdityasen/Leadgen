@@ -73,7 +73,7 @@ function AdminClients() {
   );
 
   return (
-    <div className="view-container animate-fade-in space-y-6">
+    <div className="view-container page-fill animate-fade-in space-y-6">
       <div className="view-header flex flex-col md:flex-row md:items-center justify-between gap-4">
         <div>
           <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white m-0">Clients</h1>
@@ -137,7 +137,7 @@ function AdminClients() {
       ) : visible.length === 0 ? (
         <div className="empty-state">{q || filter !== "all" ? "No clients match." : "No clients yet. Create the first one."}</div>
       ) : (
-        <div className="table-responsive">
+        <div className="table-responsive page-scroll crm-scroll">
           <table className="table">
             <thead>
               <tr>

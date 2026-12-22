@@ -24,7 +24,8 @@ export type IdPrefix =
   | "aud"
   | "rul"
   | "aev"
-  | "arn";
+  | "arn"
+  | "med";
 
 let lastTime = 0;
 let lastRandom: number[] = new Array(10).fill(0);

@@ -59,7 +59,7 @@ export function AdminOverviewView() {
     { label: "In grace", value: String(overview.accounts.grace), tone: "text-amber-600 dark:text-amber-400" },
     { label: "Expired", value: String(overview.accounts.expired), tone: "text-rose-600 dark:text-rose-400" },
     { label: "Suspended", value: String(overview.accounts.suspended), tone: "text-rose-600 dark:text-rose-400" },
-    { label: "Monthly revenue", value: formatINR(overview.mrrPaise), tone: "text-violet-600 dark:text-violet-400", hint: "active subscriptions" },
+    { label: "Monthly revenue", value: formatINR(overview.mrrPaise), tone: "text-violet-600 dark:text-violet-400", hint: "clients with paid time running" },
   ];
 
   return (
@@ -71,7 +71,7 @@ export function AdminOverviewView() {
         </div>
         <button
           type="button"
-          className="btn btn-primary btn-sm inline-flex items-center gap-1.5"
+          className="btn btn-primary btn-sm inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap"
           onClick={() => navigate("/admin/clients?new=1")}
         >
           <IconPlus size={14} /> New client
@@ -95,7 +95,19 @@ export function AdminOverviewView() {
         ))}
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      {overview.ai && !overview.ai.configured && (
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 text-sm">
+          <span>AI is not connected yet, so clients' AI replies are off. Add the provider API key once and every client desk uses it.</span>
+          <button type="button" className="btn btn-secondary btn-sm shrink-0" onClick={() => navigate("/admin/ai")}>
+            Set up AI
+          </button>
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+        {overview.ai && (
+          <Usage label="AI replies this month" value={overview.ai.repliesThisMonth} hint={overview.ai.configured ? overview.ai.model : "AI not connected"} />
+        )}
         <Usage label="Leads across clients" value={totals.leads} />
         <Usage label="Messages sent (30 days)" value={totals.sent} />
         <Usage label="Extensions online now" value={totals.online} hint={`of ${accounts.length} client${accounts.length === 1 ? "" : "s"}`} />
@@ -121,7 +133,9 @@ export function AdminOverviewView() {
                       {a.billing.state === "grace"
                         ? `Sending stops ${formatDate(a.billing.graceEndsAt)}`
                         : a.billing.state === "expired"
-                          ? `Paid until ${formatDate(a.billing.paidUntil, "never")}`
+                          ? a.billing.paidUntil
+                            ? `Paid time ended ${formatDate(a.billing.paidUntil)}`
+                            : "Has not paid yet"
                           : "Suspended by admin"}
                     </div>
                   </div>

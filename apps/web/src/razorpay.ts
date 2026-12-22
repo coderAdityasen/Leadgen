@@ -1,14 +1,17 @@
-/** Dynamic loader + minimal typings for Razorpay Checkout (subscriptions). */
+/** Dynamic loader + minimal typings for Razorpay Checkout (one-time orders). */
 
 export interface RazorpaySuccess {
   razorpay_payment_id: string;
-  razorpay_subscription_id: string;
+  razorpay_order_id: string;
   razorpay_signature: string;
 }
 
 export interface RazorpayOptions {
   key: string;
-  subscription_id: string;
+  order_id: string;
+  amount?: number;
+  currency?: string;
+  image?: string;
   name: string;
   description: string;
   prefill?: { name?: string; email?: string };

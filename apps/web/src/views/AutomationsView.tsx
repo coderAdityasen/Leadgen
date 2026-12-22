@@ -299,12 +299,13 @@ export function AutomationsView() {
           </select>
         </div>
         {runs.length === 0 && <p className="text-sm text-slate-500 m-0">Nothing has run yet.</p>}
-        <ul className="m-0 p-0 list-none divide-y divide-slate-100 dark:divide-slate-800">
+        {/* The log scrolls in its own box, so "Load more" never stretches the page. */}
+        <ul className="m-0 p-0 list-none divide-y divide-slate-100 dark:divide-slate-800 max-h-[420px] overflow-y-auto crm-scroll pr-1">
           {runs.map((run) => (
             <li key={run.id} className="py-2 text-sm flex flex-wrap gap-x-3">
               <span className="text-xs text-slate-400 w-36 shrink-0">{new Date(run.at).toLocaleString()}</span>
               <Link href={`/leads/${run.leadId}`} className="font-semibold text-indigo-600 hover:underline">{run.leadName ?? run.leadId}</Link>
-              <span className={run.outcome === "skipped" ? "text-slate-500" : "text-slate-800 dark:text-slate-200"}>{runText(run, names)}</span>
+              <span className={`min-w-0 wrap-anywhere ${run.outcome === "skipped" ? "text-slate-500" : "text-slate-800 dark:text-slate-200"}`}>{runText(run, names)}</span>
             </li>
           ))}
         </ul>

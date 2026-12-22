@@ -51,6 +51,7 @@ export const messagesRoutes: FastifyPluginAsync = async (app) => {
         aiState: r.ai_state,
         aiReason: r.ai_reason,
         outboundId: r.outbound_id,
+        mediaId: r.media_id ?? null,
         createdAt: new Date(r.created_at).toISOString(),
       })),
       nextCursor,

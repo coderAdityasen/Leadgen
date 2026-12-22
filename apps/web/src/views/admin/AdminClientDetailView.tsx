@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { CreditMeter } from "../../components/CreditMeter.js";
 import { apiRequest } from "../../api.js";
 import { Link } from "../../router.js";
 import { useSession } from "../../session.js";
@@ -24,6 +25,7 @@ type Patch = Partial<{
   status: "active" | "suspended";
   paidUntil: string | null;
   extendDays: number;
+  aiBonusCredits: number;
   billingExempt: boolean;
 }>;
 
@@ -63,12 +65,14 @@ function ClientDetail({ accountId }: { accountId: string }) {
   const [credentials, setCredentials] = useState<LoginCredentials | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const [confirmStatus, setConfirmStatus] = useState(false);
+  const [bonusInput, setBonusInput] = useState("0");
 
   const applyAccount = (a: AdminAccount) => {
     setAccount(a);
     setPaidUntilInput(toDateInput(a.billing.paidUntil));
     setNotes(a.notes);
     setName(a.name);
+    setBonusInput(String(a.aiBonusCredits ?? 0));
   };
 
   const load = useCallback(async () => {
@@ -161,7 +165,7 @@ function ClientDetail({ accountId }: { accountId: string }) {
 
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         {/* Owner */}
-        <section className={`${cardClass} p-6 space-y-4`}>
+        <section className={`${cardClass} !p-6 space-y-4`}>
           <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Owner</h2>
           {account.owner ? (
             <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 m-0">
@@ -211,16 +215,23 @@ function ClientDetail({ accountId }: { accountId: string }) {
         </section>
 
         {/* Billing */}
-        <section className={`${cardClass} p-6 space-y-4`}>
+        <section className={`${cardClass} !p-6 space-y-4`}>
           <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Billing</h2>
           <dl className="grid grid-cols-1 sm:grid-cols-2 gap-4 m-0">
-            <Stat label="Plan" value={b.plan ? `${b.plan.name} · ${formatINR(b.plan.pricePaise)}/month` : "No plan"} />
+            <Stat
+              label="Plan"
+              value={b.plan ? `${b.plan.name} · ${formatINR(b.plan.pricePaise)} / ${b.plan.periodDays} days` : "No plan"}
+            />
             <Stat label="Paid until" value={formatDate(b.paidUntil)} />
             <Stat label="Grace ends" value={formatDate(b.graceEndsAt)} />
-            <Stat label="Subscription" value={b.subscription ? b.subscription.status : "None"} />
+            <Stat label="Payment" value={b.subscription ? `Old auto-pay: ${b.subscription.status}` : "Pays monthly (one-time)"} />
             <Stat label="Sending" value={b.canSend ? "On" : "Stopped"} />
           </dl>
 
+          <p className="m-0 text-xs text-slate-500 dark:text-slate-400">
+            Got paid another way (cash, bank transfer)? Add the days here — the client's paid time moves forward from today or from
+            the current paid-until date, whichever is later.
+          </p>
           <div className="flex flex-wrap gap-2">
             <button
               type="button"
@@ -279,12 +290,38 @@ function ClientDetail({ accountId }: { accountId: string }) {
               <option value="">No plan</option>
               {plans.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} — {formatINR(p.pricePaise)}/month{p.active ? "" : " (inactive)"}
+                  {p.name} — {formatINR(p.pricePaise)} / {p.periodDays} days{p.active ? "" : " (hidden)"}
                 </option>
               ))}
               {b.plan && !plans.some((p) => p.id === b.plan?.id) && <option value={b.plan.id}>{b.plan.name}</option>}
             </select>
           </label>
+
+          <div className="space-y-3 rounded-xl border border-slate-200 p-4 dark:border-slate-800">
+            <h3 className="m-0 text-sm font-bold text-slate-900 dark:text-white">AI replies this month</h3>
+            <CreditMeter credits={account.aiCredits} compact />
+            <form
+              className="flex flex-col gap-2 sm:flex-row sm:items-end"
+              onSubmit={(e) => {
+                e.preventDefault();
+                const n = Number(bonusInput);
+                if (!Number.isInteger(n) || n < 0) {
+                  push("error", "Extra AI replies must be 0 or more.");
+                  return;
+                }
+                void patch("bonus", { aiBonusCredits: n }, `Extra AI replies set to ${n} a month.`);
+              }}
+            >
+              <label className="flex flex-col gap-1.5 text-sm font-semibold text-slate-700 dark:text-slate-300 sm:w-56">
+                Extra AI replies / month
+                <input type="number" min={0} step={1} value={bonusInput} onChange={(e) => setBonusInput(e.target.value)} />
+              </label>
+              <button type="submit" className="btn btn-secondary btn-sm" disabled={anyBusy}>
+                {busy === "bonus" ? "Saving…" : "Save extra replies"}
+              </button>
+            </form>
+            <p className="m-0 text-xs text-slate-500 dark:text-slate-400">Added on top of the plan's monthly AI replies, every month, until you change it.</p>
+          </div>
 
           <div className="sm:w-80">
             <Toggle
@@ -311,7 +348,7 @@ function ClientDetail({ accountId }: { accountId: string }) {
       </div>
 
       {/* Name + notes */}
-      <section className={`${cardClass} p-6 space-y-4`}>
+      <section className={`${cardClass} !p-6 space-y-4`}>
         <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Details &amp; notes</h2>
         <form
           className="flex flex-col sm:flex-row sm:items-end gap-2"
@@ -343,7 +380,7 @@ function ClientDetail({ accountId }: { accountId: string }) {
         </button>
       </section>
 
-      <section className={`${cardClass} p-6 space-y-4`}>
+      <section className={`${cardClass} !p-6 space-y-4`}>
         <h2 className="text-lg font-bold text-slate-900 dark:text-white m-0">Payments</h2>
         <PaymentsTable payments={payments} />
       </section>

@@ -4,6 +4,7 @@ import {
   classifyChatKind,
   pnLidArg,
   type SendResult,
+  type SendMedia,
   type InboundObserved,
   type ActiveChatInfo,
   type OpenChatResult,
@@ -463,8 +464,8 @@ async function initBridge(port: MessagePort) {
     }
 
     if (msg.type === "leaddesk.command.sendText") {
-      const { outboundId, toJid, body } = msg.payload;
-      const sendResult = await executeSend(toJid, body);
+      const { toJid, body, media } = msg.payload;
+      const sendResult = await executeSend(toJid, body, media);
       port.postMessage({
         source: "leaddesk-page",
         version: 1,
@@ -837,12 +838,30 @@ async function resolveSendWid(toE164: unknown): Promise<
   }
 }
 
-async function executeSend(toJid: string, body: string): Promise<SendResult> {
+async function executeSend(toJid: string, body: string, media?: SendMedia): Promise<SendResult> {
   const WPP = (window as any).WPP;
   let rawResult: unknown;
 
+  if (media && !(typeof media.dataUrl === "string" && /^data:image\/(jpeg|png|webp);base64,/.test(media.dataUrl))) {
+    // Checked before WhatsApp is asked to send anything, so this is a plain failure.
+    return { ok: false, outcome: "failed", errorClass: "media_invalid", detail: "Image data is not a JPEG, PNG or WebP" };
+  }
+
   try {
-    rawResult = await WPP.chat.sendTextMessage(toJid, body, SEND_OPTIONS);
+    if (media) {
+      // Image with the message text as its caption. Same send options as text (no ack wait,
+      // no mark-read); a link preview does not apply to media.
+      const { linkPreview: _unused, ...fileOptions } = SEND_OPTIONS;
+      rawResult = await WPP.chat.sendFileMessage(toJid, media.dataUrl, {
+        ...fileOptions,
+        type: "image",
+        caption: body,
+        filename: media.filename,
+        mimetype: media.mime,
+      });
+    } else {
+      rawResult = await WPP.chat.sendTextMessage(toJid, body, SEND_OPTIONS);
+    }
   } catch (err: any) {
     return {
       ok: false,
@@ -858,7 +877,7 @@ async function executeSend(toJid: string, body: string): Promise<SendResult> {
       ok: false,
       outcome: "uncertain",
       errorClass: "missing_id",
-      detail: "sendTextMessage resolved with no readable message id",
+      detail: `${media ? "sendFileMessage" : "sendTextMessage"} resolved with no readable message id`,
     };
   }
 
