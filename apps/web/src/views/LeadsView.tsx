@@ -20,6 +20,8 @@ import { LeadBoardTable } from "../components/LeadBoardTable.js";
 import { LeadMobileCard } from "../components/LeadCells.js";
 import { AddLeadModal } from "../components/AddLeadModal.js";
 import { ImportLeadsModal } from "../components/ImportLeadsModal.js";
+import { importDoneText } from "../importUpdate.js";
+import { downloadLeadsCsv, exportSummary, exportUrl } from "../leadExport.js";
 import { FilterPopover, DEFAULT_FILTERS, activeFilterCount, type BoardFilters, type TriState } from "../components/FilterPopover.js";
 import { ToastStack, useToasts } from "../components/Toast.js";
 import { isFollowUpFilter } from "../followUp.js";
@@ -162,6 +164,7 @@ export function LeadsView() {
   const [allMatching, setAllMatching] = useState<{ stageId: string | null } | null>(null);
   const [loadingMore, setLoadingMore] = useState<string | null>(null);
   const [showImport, setShowImport] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [showAdd, setShowAdd] = useState(() => new URLSearchParams(window.location.search).get("new") === "1");
 
   const requestSeq = useRef(0);
@@ -365,14 +368,16 @@ export function LeadsView() {
           return false;
         }
       },
-      startSequence: async (lead, sequenceId) => {
+      startSequence: async (lead, sequenceId, startAtStep) => {
         try {
           await apiRequest(`/api/v1/sequences/${sequenceId}/enrollments`, {
             method: "POST",
             headers: { "Idempotency-Key": newIdempotencyKey() },
-            body: JSON.stringify({ leadId: lead.id }),
+            body: JSON.stringify(startAtStep && startAtStep > 1 ? { leadId: lead.id, startAtStep } : { leadId: lead.id }),
           });
-          toast("success", `Sequence started for ${lead.displayName}.`);
+          toast("success", startAtStep && startAtStep > 1
+            ? `Sequence resumed at step ${startAtStep} for ${lead.displayName}.`
+            : `Sequence started for ${lead.displayName}.`);
           await loadBoard(true);
         } catch (err) {
           toast("error", `Couldn't start sequence: ${errorText(err)}`);
@@ -584,6 +589,21 @@ export function LeadsView() {
           </div>
           <button type="button" className="btn btn-secondary btn-sm shrink-0" onClick={() => setShowImport(true)}>
             Import CSV
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm shrink-0"
+            disabled={exporting}
+            title="Download every lead matching the search and filters (and the open stage) as CSV"
+            onClick={() => {
+              setExporting(true);
+              downloadLeadsCsv(exportUrl(filterParams(filters, debouncedSearch), view === "stages" ? openStageId : null))
+                .then((r) => toast(r.rows === 0 ? "info" : "success", exportSummary(r)))
+                .catch((err) => toast("error", `Export failed: ${errorText(err)}`))
+                .finally(() => setExporting(false));
+            }}
+          >
+            {exporting ? "Exporting…" : "Export CSV"}
           </button>
           <button type="button" className="btn btn-primary btn-sm shrink-0" onClick={() => setShowAdd(true)}>
             <IconPlus size={16} />
@@ -893,9 +913,9 @@ export function LeadsView() {
           stages={stages}
           defaultStageId={openStageId}
           onClose={() => setShowImport(false)}
-          onImported={(n) => {
+          onImported={(n, updated) => {
             setShowImport(false);
-            toast("success", `${n} lead${n === 1 ? "" : "s"} imported.`);
+            toast("success", importDoneText(n, updated));
             void loadBoard(true);
           }}
         />

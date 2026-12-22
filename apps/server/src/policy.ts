@@ -20,6 +20,10 @@ export interface DeskPolicy {
   default_inbound_source?: string | null;
   /** Greeting word for leads without a real name, e.g. "there" (migration 009). */
   name_fallback?: string | null;
+  /** Weekly off days for drips, "0,6" (0 = Sunday) (migration 016, W1). */
+  closed_weekdays?: string | null;
+  /** Holiday dates for drips, "2026-11-08,2027-03-04" (migration 016, W1). */
+  closed_dates?: string | null;
   updated_at: number;
 }
 

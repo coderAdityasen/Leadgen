@@ -84,6 +84,9 @@ function row(lead: CrmLeadCard, v: ChatListView, a: ChatListActions): HTMLElemen
   const tags: Child[] = [];
   if (lead.doNotMessage) tags.push(h("span", { class: "cl-tag danger" }, "Do not message"));
   else if (lead.enrollment) tags.push(h("span", { class: "cl-tag" }, `Step ${lead.enrollment.stepNumber ?? "–"}/${lead.enrollment.totalSteps}`));
+  else if (lead.lastEnrollment && lead.lastEnrollment.status !== "completed") {
+    tags.push(h("span", { class: "cl-tag", title: `${lead.lastEnrollment.sequenceName}: ${lead.lastEnrollment.summary}` }, "Sequence stopped"));
+  }
   if (lead.aiEnabled && !lead.doNotMessage) tags.push(h("span", { class: "cl-tag" }, "AI"));
 
   const classes = ["cl-row"];

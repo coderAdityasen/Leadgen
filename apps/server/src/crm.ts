@@ -4,14 +4,15 @@
  */
 import type { Db } from "./db.js";
 import { emitAutomationEvent, scheduleDrain, type Origin } from "./automation.js";
-import { generateUlid } from "@leaddesk/shared";
+import { enrollmentSummaryText, generateUlid } from "@leaddesk/shared";
 import { parseAndNormalizePhone } from "./phone.js";
 import { clockFor, followUpClock, followUpCondition, followUpCounts, parseFollowUpAt, parseFollowUpNote, parseFollowUpScope, decodeFollowUpCursor, encodeFollowUpCursor, type FollowUpClock, type FollowUpScope } from "./followUp.js";
+import { mergeNotes, NotesConflictError, parseNotesConcurrency } from "./leadNotes.js";
 import { addLeadTags, canonicalSource, normalizeTags, removeLeadTags, setLeadTags, tagsFor } from "./leadSource.js";
 
 export type Result<T> =
   | { ok: true; value: T }
-  | { ok: false; status: number; code: string; message: string };
+  | { ok: false; status: number; code: string; message: string; details?: Record<string, unknown> };
 
 const fail = (status: number, code: string, message: string) =>
   ({ ok: false, status, code, message }) as const;
@@ -65,6 +66,21 @@ export interface LeadCard {
     sequenceName: string;
     stepNumber: number | null;
     totalSteps: number;
+  } | null;
+  /**
+   * N18: the most recent sequence that ended (stopped / completed / cancelled), only when nothing
+   * is running, so a drip that stopped is visible with its reason instead of disappearing.
+   */
+  lastEnrollment: {
+    id: string;
+    sequenceId: string;
+    sequenceName: string;
+    status: string;
+    stopReason: string | null;
+    stoppedAt: string | null;
+    stepsSent: number;
+    totalSteps: number;
+    summary: string;
   } | null;
   nextMessage: {
     outboundId: string;
@@ -142,6 +158,40 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     });
   }
 
+  const lastEnrollments = new Map<string, NonNullable<LeadCard["lastEnrollment"]>>();
+  const endedLeadIds = idList.filter((id) => !enrollments.has(id));
+  const endedRows = await inChunks(endedLeadIds, (chunk, marks) =>
+    db
+      .prepare(`
+        SELECT e.id, e.lead_id, e.sequence_id, q.name AS sequence_name, e.status, e.stop_reason, e.stopped_at,
+          (SELECT COUNT(*) FROM sequence_step x WHERE x.sequence_id = e.sequence_id) AS total_steps,
+          (SELECT COUNT(*) FROM outbound_queue o WHERE o.enrollment_id = e.id AND o.status = 'sent') AS steps_sent
+        FROM sequence_enrollment e
+        JOIN sequence q ON q.id = e.sequence_id
+        WHERE e.status != 'active' AND e.lead_id IN (${marks})
+          AND e.id = (
+            SELECT e2.id FROM sequence_enrollment e2 WHERE e2.lead_id = e.lead_id
+            ORDER BY e2.started_at DESC, e2.id DESC LIMIT 1
+          )
+      `)
+      .all(...chunk)
+  );
+  for (const e of endedRows) {
+    const stepsSent = Number(e.steps_sent ?? 0);
+    const totalSteps = Number(e.total_steps ?? 0);
+    lastEnrollments.set(e.lead_id, {
+      id: e.id,
+      sequenceId: e.sequence_id,
+      sequenceName: e.sequence_name,
+      status: e.status,
+      stopReason: e.stop_reason ?? null,
+      stoppedAt: iso(e.stopped_at),
+      stepsSent,
+      totalSteps,
+      summary: enrollmentSummaryText({ status: e.status, stopReason: e.stop_reason ?? null, stepsSent, totalSteps }),
+    });
+  }
+
   const nextByLead = new Map<string, LeadCard["nextMessage"]>();
   const scheduledByLead = new Map<string, number>();
   const pending = (await inChunks(idList, (chunk, marks) =>
@@ -201,6 +251,7 @@ async function buildCards(db: Db, rows: any[]): Promise<LeadCard[]> {
     lastInboundAt: iso(r.last_inbound_at),
     lastOutboundAt: iso(r.last_outbound_at),
     enrollment: enrollments.get(r.id) ?? null,
+    lastEnrollment: enrollments.has(r.id) ? null : lastEnrollments.get(r.id) ?? null,
     nextMessage: nextByLead.get(r.id) ?? null,
     pendingScheduled: scheduledByLead.get(r.id) ?? 0,
   }));
@@ -274,6 +325,32 @@ export function parseBoardFilter(raw: Record<string, unknown> | null | undefined
   };
 }
 
+/**
+ * Digits to look for in stored E.164 numbers when someone searches a phone number (S1).
+ * People type numbers the way they see them: "098290 12345" (Indian trunk 0), "0091 98290 12345"
+ * (international 00), "+91-98290-12345". Stored numbers are "+919829012345", so leading zeros
+ * are dropped (a bare "0" or "00" keeps its digits). Returns null when the search has no digits.
+ */
+export function phoneSearchDigits(q: string): string | null {
+  const digits = q.replace(/\D/g, "");
+  if (!digits) return null;
+  const stripped = digits.replace(/^0+/, "");
+  return stripped || digits;
+}
+
+/**
+ * Phone part of a search: matches any number on the lead, not just the primary one, so a
+ * customer's second WhatsApp number kept by a merge (N3) or added later is findable too.
+ */
+export function phoneSearchCondition(q: string): { sql: string; params: string[] } | null {
+  const digits = phoneSearchDigits(q);
+  if (!digits) return null;
+  return {
+    sql: "EXISTS (SELECT 1 FROM phone_identity px WHERE px.lead_id = l.id AND px.e164 LIKE ?)",
+    params: [`%${digits}%`],
+  };
+}
+
 /** WHERE parts for a filter (expects `lead l` joined with primary phone `p`). */
 export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = { withStage: true }) {
   const where: string[] = [];
@@ -286,12 +363,10 @@ export function filterConditions(f: BoardFilter, opts: { withStage: boolean } = 
   const q = f.q?.trim();
   if (q) {
     const term = `%${q}%`;
-    const digits = q.replace(/\D/g, "");
-    where.push(
-      `(l.display_name LIKE ? OR l.email LIKE ? OR l.company LIKE ? OR l.notes LIKE ?${digits ? " OR p.e164 LIKE ?" : ""})`
-    );
+    const phone = phoneSearchCondition(q);
+    where.push(`(l.display_name LIKE ? OR l.email LIKE ? OR l.company LIKE ? OR l.notes LIKE ?${phone ? ` OR ${phone.sql}` : ""})`);
     params.push(term, term, term, term);
-    if (digits) params.push(`%${digits}%`);
+    if (phone) params.push(...phone.params);
   }
   if (f.ai) where.push(`l.ai_enabled = ${f.ai === "yes" ? 1 : 0}`);
   if (f.auto) where.push(`l.automation_paused = ${f.auto === "yes" ? 0 : 1}`);
@@ -531,6 +606,8 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
   if (b["notes"] !== undefined && (typeof b["notes"] !== "string" || b["notes"].length > 10000)) {
     return fail(400, "validation", "notes must be a string of at most 10,000 characters.");
   }
+  const notesCc = parseNotesConcurrency(b);
+  if (!notesCc.ok) return fail(400, "validation", notesCc.message);
   for (const flag of ["aiEnabled", "requireApproval", "automationPaused", "doNotMessage"]) {
     if (b[flag] !== undefined && typeof b[flag] !== "boolean") {
       return fail(400, "validation", `${flag} must be true or false.`);
@@ -576,7 +653,20 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
   const stageId = (b["stageId"] as string | undefined) ?? lead.stage_id;
   const stageChangedAt = stageId !== lead.stage_id ? now : lead.stage_changed_at ?? lead.created_at;
 
+  // Notes: merged against the row as it is inside the write lock, so two saves can't both win.
+  let notesValue: string = lead.notes;
+  try {
   await db.transaction(async () => {
+    if (typeof b["notes"] === "string") {
+      if (notesCc.base === null) {
+        notesValue = b["notes"];
+      } else {
+        const fresh = await db.prepare("SELECT notes FROM lead WHERE id = ?").get(leadId) as { notes: string | null } | undefined;
+        const m = mergeNotes(notesCc.base, b["notes"], fresh?.notes ?? "", notesCc.keepBoth);
+        if (m.kind !== "ok") throw new NotesConflictError(m.current, m.kind === "too_long");
+        notesValue = m.notes;
+      }
+    }
     await db.prepare(`
       UPDATE lead
       SET display_name = ?, notes = ?, stage_id = ?, ai_enabled = ?, require_approval = ?,
@@ -586,7 +676,7 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
       WHERE id = ?
     `).run(
       typeof b["displayName"] === "string" ? b["displayName"].trim() : lead.display_name,
-      typeof b["notes"] === "string" ? b["notes"] : lead.notes,
+      notesValue,
       stageId,
       flag("aiEnabled", lead.ai_enabled),
       flag("requireApproval", lead.require_approval),
@@ -640,6 +730,14 @@ export async function updateLead(db: Db, leadId: string, body: unknown, opts: Up
       `).run(now, leadId);
     }
   });
+  } catch (err) {
+    if (err instanceof NotesConflictError) {
+      return err.tooLong
+        ? { ok: false, status: 409, code: "notes_too_long", message: "Someone else changed these notes meanwhile and both versions together are longer than 10,000 characters. Shorten the notes and save again.", details: { currentNotes: err.current } }
+        : { ok: false, status: 409, code: "notes_conflict", message: "Someone else changed these notes after you opened them. Nothing was overwritten: choose what to keep.", details: { currentNotes: err.current } };
+    }
+    throw err;
+  }
 
   return { ok: true, value: null };
 }

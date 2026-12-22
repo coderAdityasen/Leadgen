@@ -8,6 +8,7 @@ import {
 } from "../policy.js";
 import type { OutboundQueueRow } from "../queue.js";
 import { invalidTemplateToken, renderTemplate, type NameSource } from "../template.js";
+import { planSequenceRetry } from "../retrySequence.js";
 
 const MAX_BODY_CHARS = 4096;
 
@@ -621,19 +622,38 @@ export const outboundRoutes: FastifyPluginAsync = async (app) => {
     }
 
     const now = Date.now();
-    await db.prepare(`
-      UPDATE outbound_queue
-      SET
-        status = 'queued',
-        due_at = ?,
-        attempt_count = 0,
-        claim_token_hash = NULL,
-        ack_token_hash = NULL,
-        claimed_by_device_id = NULL
-      WHERE id = ?
-    `).run(now, id);
+    // RF1: a failed sequence step stopped its enrollment; retrying it must let the drip continue.
+    const outcome = await db.transaction(async () => {
+      const plan = await planSequenceRetry(db, row);
+      if (!plan.ok) return plan;
+      await db.prepare(`
+        UPDATE outbound_queue
+        SET
+          status = 'queued',
+          due_at = ?,
+          attempt_count = 0,
+          claim_token_hash = NULL,
+          ack_token_hash = NULL,
+          claimed_by_device_id = NULL
+        WHERE id = ?
+      `).run(now, id);
+      if (plan.reactivateEnrollmentId) {
+        await db.prepare(`
+          UPDATE sequence_enrollment
+          SET status = 'active', stopped_at = NULL, stop_reason = NULL
+          WHERE id = ? AND status = 'stopped' AND stop_reason = 'step_failed'
+        `).run(plan.reactivateEnrollmentId);
+      }
+      return plan;
+    });
+    if (!outcome.ok) {
+      return reply.code(409).send({ error: { code: outcome.code, message: outcome.message, details: {} } });
+    }
 
     const updated = await db.prepare("SELECT * FROM outbound_queue WHERE id = ?").get(id) as OutboundQueueRow;
-    return reply.code(200).send(formatOutboundRow(updated));
+    return reply.code(200).send({
+      ...formatOutboundRow(updated),
+      ...(row.enrollment_id ? { sequenceResumed: outcome.sequenceResumed } : {}),
+    });
   });
 };

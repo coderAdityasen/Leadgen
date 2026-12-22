@@ -3,8 +3,9 @@ import { aiReasonLabel } from "../aiReasons.js";
 import { useEffect, useRef, useState } from "react";
 import { runText, type RunItem } from "../automationRules.js";
 import { apiRequest } from "../api.js";
+import { afterNotesSave, notesConflictFrom, notesSaveBody, refreshNotes, resolveConflict, type NotesConflict, type NotesEdit } from "../leadNotes.js";
 import { useRouter } from "../router.js";
-import { generateUlid } from "@leaddesk/shared";
+import { displayMessageBody, generateUlid } from "@leaddesk/shared";
 
 interface Stage {
   id: string;
@@ -29,10 +30,17 @@ interface LeadEnrollment {
   stoppedAt: string | null;
   /** Every step sent; waiting to see if the lead replies before a "no reply" rule runs. */
   waitingForReplyUntil?: string | null;
+  /** N18: why it ended ('replied', 'opted_out', ...); older servers omit these. */
+  stopReason?: string | null;
+  stepsSent?: number;
+  totalSteps?: number;
+  summary?: string;
 }
 
 interface LeadMessage {
   id: string;
+  /** N16: "image", "sticker", ... for media (body is then a placeholder like "📷 Photo"). */
+  mediaType?: string | null;
   direction: "inbound" | "outbound";
   body: string;
   fromMe: boolean;
@@ -191,6 +199,8 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   const [enrollments, setEnrollments] = useState<LeadEnrollment[]>([]);
   const [selectedSeqId, setSelectedSeqId] = useState("");
   const [enrolling, setEnrolling] = useState(false);
+  /** Re-enroll helper: 1 = from the start, 2 = skip step 1 (e.g. Day 0 already sent). */
+  const [startAtStep, setStartAtStep] = useState(1);
   const [ruleRuns, setRuleRuns] = useState<RunItem[]>([]);
   const [timelineMessages, setTimelineMessages] = useState<LeadMessage[]>([]);
   // The timeline reads oldest -> newest like a chat: keep it scrolled to the newest message.
@@ -201,7 +211,17 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   }, [timelineMessages]);
   const [notesError, setNotesError] = useState<string | null>(null);
   // Last notes value known to be persisted on the server; used to detect unsaved edits.
+  // Server notes the current edit started from; sent as notesBase so a stale page can't wipe
+  // a note saved meanwhile from WhatsApp or another tab (2026-12-14).
   const savedNotesRef = useRef<string>("");
+  const notesTextRef = useRef<string>("");
+  const [notesConflict, setNotesConflict] = useState<NotesConflict | null>(null);
+  const [notesInfo, setNotesInfo] = useState<string | null>(null);
+  const applyNotesEdit = (edit: NotesEdit) => {
+    savedNotesRef.current = edit.base;
+    notesTextRef.current = edit.text;
+    setNotesText(edit.text);
+  };
 
   // Composer state
   const [quickReplies, setQuickReplies] = useState<QuickReply[]>([]);
@@ -283,8 +303,8 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       ]);
       setLead(leadRes);
       // Keep unsaved note edits when refreshing after phone/enroll actions.
-      setNotesText((prev) => (initial || prev === savedNotesRef.current ? leadRes.notes : prev));
-      savedNotesRef.current = leadRes.notes;
+      // Keep unsaved note edits (and the text they started from) when refreshing after actions.
+      applyNotesEdit(refreshNotes({ text: notesTextRef.current, base: savedNotesRef.current }, leadRes.notes, initial));
       setQuickReplies(qrRes.items);
       setStages(stagesRes.items);
       setSequences(seqRes.items);
@@ -332,25 +352,42 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
     }
   };
 
-  const saveNotes = async () => {
+  const saveNotes = async (override?: NotesEdit) => {
     setSavingNotes(true);
     setNotesSuccess(false);
     setNotesError(null);
-    const toSave = notesText;
+    setNotesInfo(null);
+    const edit = override ?? { text: notesTextRef.current, base: savedNotesRef.current };
+    if (override) applyNotesEdit(override);
     try {
       const updated = await apiRequest<LeadDetail>(`/api/v1/leads/${leadId}`, {
         method: "PATCH",
-        body: JSON.stringify({ notes: toSave }),
+        body: JSON.stringify(notesSaveBody(edit)),
       });
       setLead(updated);
-      savedNotesRef.current = toSave;
+      setNotesConflict(null);
+      const done = afterNotesSave(edit.text, updated.notes);
+      // Typing that happened while the save was in flight stays in the box.
+      if (notesTextRef.current === edit.text) applyNotesEdit(done.edit);
+      else savedNotesRef.current = done.edit.base;
+      setNotesInfo(done.message);
       setNotesSuccess(true);
       setTimeout(() => setNotesSuccess(false), 2500);
     } catch (err: unknown) {
-      setNotesError((err as { message?: string }).message || "Failed to save notes");
+      const conflict = notesConflictFrom(err, edit.text);
+      if (conflict) setNotesConflict(conflict);
+      else setNotesError((err as { message?: string }).message || "Failed to save notes");
     } finally {
       setSavingNotes(false);
     }
+  };
+
+  const chooseNotes = (choice: "keep_both" | "mine" | "theirs") => {
+    if (!notesConflict) return;
+    const next = resolveConflict(notesConflict, choice);
+    setNotesConflict(null);
+    if (next.save) void saveNotes(next.edit);
+    else applyNotesEdit(next.edit);
   };
 
   const handleSendNow = async () => {
@@ -456,7 +493,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
   };
 
   const handleDeletePhone = async (phoneId: string) => {
-    if (!confirm("Are you sure you want to delete this phone number?")) return;
+    if (!confirm("Delete this phone number? If it is the primary and the lead has another number, that number becomes primary. The lead's only number cannot be deleted.")) return;
     try {
       await apiRequest(`/api/v1/phones/${phoneId}`, { method: "DELETE" });
       loadLead();
@@ -475,6 +512,15 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
     }
   };
 
+  const handleRestore = async () => {
+    try {
+      await apiRequest(`/api/v1/leads/${leadId}/restore`, { method: "POST" });
+      await loadLead();
+    } catch (err: unknown) {
+      alert((err as { message?: string }).message || "Failed to restore lead");
+    }
+  };
+
   const handleEnroll = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSeqId) return;
@@ -484,8 +530,9 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       await apiRequest(`/api/v1/sequences/${selectedSeqId}/enrollments`, {
         method: "POST",
         headers: { "Idempotency-Key": idempotencyKey },
-        body: JSON.stringify({ leadId }),
+        body: JSON.stringify(startAtStep > 1 ? { leadId, startAtStep } : { leadId }),
       });
+      setStartAtStep(1);
       loadLead();
     } catch (err: unknown) {
       alert((err as { message?: string }).message || "Failed to enroll lead");
@@ -493,6 +540,23 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
       setEnrolling(false);
     }
   };
+
+  // N18: newest enrollment that ended, shown when nothing is running (list is newest first).
+  const lastEnded =
+    !enrollments.some((e) => e.status === "active") && enrollments[0] && enrollments[0].status !== "active"
+      ? enrollments[0]
+      : null;
+  const resumeAt =
+    lastEnded &&
+    lastEnded.status !== "completed" &&
+    !["opted_out", "do_not_message", "archived"].includes(lastEnded.stopReason ?? "") &&
+    typeof lastEnded.stepsSent === "number" &&
+    typeof lastEnded.totalSteps === "number" &&
+    lastEnded.stepsSent + 1 >= 2 &&
+    lastEnded.stepsSent + 1 <= lastEnded.totalSteps
+      ? lastEnded.stepsSent + 1
+      : null;
+  const selectedStepCount = sequences.find((s) => s.id === selectedSeqId)?.stepCount ?? 0;
 
   const handleCancelEnrollment = async (enrId: string) => {
     if (!confirm("Cancel sequence enrollment? Any queued or needs_approval step will be aborted.")) return;
@@ -558,6 +622,15 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
             onClick={handleArchive}
           >
             Archive Lead
+          </button>
+        )}
+        {lead.archivedAt && !lead.mergedInto && (
+          <button
+            className="btn btn-primary text-sm px-4 py-2 rounded-lg"
+            onClick={handleRestore}
+            title="Put this lead back on the board in its stage. Stopped sequences are not restarted."
+          >
+            Restore Lead
           </button>
         )}
       </div>
@@ -863,6 +936,30 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                     </div>
                   ))}
               </div>
+            ) : lastEnded ? (
+              // N18: the drip stopped (lead replied, STOP, ...) — say so instead of showing nothing.
+              <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/40">
+                <div className="font-bold text-sm text-slate-900 dark:text-white">{lastEnded.sequenceName}</div>
+                <span
+                  className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-semibold mt-1 ${
+                    lastEnded.status === "completed"
+                      ? "bg-slate-200 text-slate-800 dark:bg-slate-700 dark:text-slate-200"
+                      : "bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300"
+                  }`}
+                >
+                  {lastEnded.summary ?? (lastEnded.status === "completed" ? "Completed" : "Stopped")}
+                </span>
+                {lastEnded.stoppedAt && (
+                  <span className="text-xs text-slate-500 dark:text-slate-400 ml-2">
+                    {new Date(lastEnded.stoppedAt).toLocaleString()}
+                  </span>
+                )}
+                {resumeAt && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 m-0 mt-2">
+                    To continue, pick this sequence below and start at step {resumeAt}.
+                  </p>
+                )}
+              </div>
             ) : null}
             {/* A lead only waiting for a reply can be put in another sequence (that ends the wait). */}
             {!enrollments.some((e) => e.status === "active" && !e.waitingForReplyUntil) && (
@@ -872,10 +969,13 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                     No active sequences with steps available.
                   </p>
                 ) : (
-                  <form onSubmit={handleEnroll} className="flex gap-2 items-center">
+                  <form onSubmit={handleEnroll} className="flex gap-2 items-center flex-wrap">
                     <select
                       value={selectedSeqId}
-                      onChange={(e) => setSelectedSeqId(e.target.value)}
+                      onChange={(e) => {
+                        setSelectedSeqId(e.target.value);
+                        setStartAtStep(1);
+                      }}
                       className="flex-1 px-3 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 transition-colors"
                     >
                       {sequences
@@ -886,6 +986,21 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                           </option>
                         ))}
                     </select>
+                    {selectedStepCount > 1 && (
+                      <select
+                        value={startAtStep}
+                        onChange={(e) => setStartAtStep(Number(e.target.value))}
+                        aria-label="Start at step"
+                        title="Start later in the sequence (the chosen step goes out now)"
+                        className="px-2 py-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white text-xs"
+                      >
+                        {Array.from({ length: selectedStepCount }, (_, i) => i + 1).map((n) => (
+                          <option key={n} value={n}>
+                            {n === 1 ? "From step 1" : `From step ${n}`}
+                          </option>
+                        ))}
+                      </select>
+                    )}
                     <button
                       type="submit"
                       className="btn btn-primary text-xs px-4 py-2 font-medium rounded-lg whitespace-nowrap"
@@ -943,7 +1058,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                 )}
                 <button
                   className="btn btn-primary text-xs px-4 py-2 font-medium rounded-lg"
-                  onClick={saveNotes}
+                  onClick={() => void saveNotes()}
                   disabled={savingNotes}
                 >
                   {savingNotes ? "Saving..." : "Save Notes"}
@@ -960,12 +1075,47 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
               </div>
             )}
 
+            {notesInfo && (
+              <div className="p-3 rounded-lg bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-900 text-sky-800 dark:text-sky-300 text-xs" role="status">
+                {notesInfo}
+              </div>
+            )}
+
+            {notesConflict && (
+              <div
+                className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs space-y-2"
+                role="alert"
+              >
+                <div className="font-semibold">
+                  Someone changed these notes (WhatsApp panel or another tab) after you opened this page. Nothing was overwritten.
+                </div>
+                <div>Their notes now:</div>
+                <pre className="whitespace-pre-wrap font-mono bg-white/70 dark:bg-slate-900/60 rounded p-2 max-h-40 overflow-auto">
+                  {notesConflict.theirs || "(empty)"}
+                </pre>
+                <div className="flex flex-wrap gap-2">
+                  <button className="btn btn-primary text-xs px-3 py-1.5 rounded-lg" onClick={() => chooseNotes("keep_both")} disabled={savingNotes}>
+                    Keep both
+                  </button>
+                  <button className="btn text-xs px-3 py-1.5 rounded-lg" onClick={() => chooseNotes("mine")} disabled={savingNotes}>
+                    Replace with mine
+                  </button>
+                  <button className="btn text-xs px-3 py-1.5 rounded-lg" onClick={() => chooseNotes("theirs")} disabled={savingNotes}>
+                    Discard mine, use theirs
+                  </button>
+                </div>
+              </div>
+            )}
+
             <textarea
               rows={6}
               className="w-full px-3.5 py-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500 text-sm font-mono transition-colors"
               placeholder="Record business context, budget, timeline, pain points..."
               value={notesText}
-              onChange={(e) => setNotesText(e.target.value)}
+              onChange={(e) => {
+                notesTextRef.current = e.target.value;
+                setNotesText(e.target.value);
+              }}
             />
           </div>
 
@@ -1155,7 +1305,7 @@ export function LeadDetailView({ leadId }: { leadId: string }) {
                           />
                         </a>
                       )}
-                      <p className="whitespace-pre-wrap wrap-anywhere font-sans m-0">{msg.body}</p>
+                      <p className="whitespace-pre-wrap wrap-anywhere font-sans m-0">{displayMessageBody(msg.body, msg.mediaType)}</p>
                       <div className="flex items-center justify-end gap-1 mt-1 text-[10px] opacity-70">
                         <span>
                           {new Date(msg.waTimestamp).toLocaleString([], {

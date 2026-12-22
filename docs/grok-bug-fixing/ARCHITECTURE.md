@@ -189,6 +189,116 @@ Full design and as-built notes: `AUTOMATION.md`.
   sequence is saved or started by a rule.
 * A STOP is not a reply for automation (`lead_replied` is not emitted for an opt-out message).
 
+## Inbound echo guard, media placeholders, ended sequences N16–N18 (done, 2026-12-06)
+
+* Inbound order in `routes/inbound.ts`: validate → `sanitizeMessageBody` (base64 → "📷 Photo",
+  clamp 4096) → dedupe by WhatsApp id → `fromMe` (flag or `true_` id) → read-only lead lookup +
+  `findOutboundEcho` (our send coming back = outbound log row, stop) → lead resolution →
+  ONE transaction: insert inbound row (`ai_state` NULL) + `applyInboundRules` + `onCustomerMessage`
+  → AI decision updates that row. Rules never run for a message that is not stored.
+* Shared helpers: `packages/shared/src/media.ts` (`describeWaMessage`, `sanitizeMessageBody`,
+  `displayMessageBody`), `enrollment.ts` (`enrollmentSummaryText`).
+* Lead cards carry `lastEnrollment` (newest ended enrollment when none is active);
+  `GET /enrollments` returns `stopReason` / `summary`. `startAtStep` re-enrolls at a later step.
+
+## E1 lead CSV export (done, 2026-12-07)
+
+* `src/leadExport.ts` + `GET /leads/export`: board filters (`filterConditions`) + `merged_into IS NULL`,
+  keyset pages of 1,000 on `(created_at, id)`, cap 50,000, import-compatible headers, desk-timezone
+  dates, BOM, formula guard. Web "Export CSV" on the Leads page.
+* **P3 must scope:** agents export only their leads (`leadScope`), or export becomes owner-only.
+
+## R1 archived lead comes back (done, 2026-12-08)
+
+* `src/leadRestore.ts`: `reopenArchivedOnMessage` (inbound transaction, after opt-out/opt-in rules;
+  not for STOP, do-not-message, merged, or messages older than `archived_at`; follow-up due now
+  with a "Came back" note) and `restoreLead` (`POST /leads/:id/restore`, bulk `restore`).
+* `POST /leads` 409 and import duplicates say when the existing lead is archived.
+* **P3 must scope:** restore / 409 `leadId` respect `leadScope`.
+
+## S1 phone search (done, 2026-12-09)
+
+* `crm.ts` `phoneSearchDigits` / `phoneSearchCondition`: typed digits minus leading zeros
+  ("098290 12345", "0091 …"), matched with `EXISTS` over all of the lead's `phone_identity` rows
+  (second numbers, merged numbers). Shared by `filterConditions` and `GET /leads`.
+* Duplicate-number 409s (`POST /leads`, `POST /leads/:id/phones`) name the lead and return `leadId`.
+* **P3 must scope:** search and 409 details respect `leadScope`.
+
+## K1 stage delete (done, 2026-12-10)
+
+* `src/stageDelete.ts`: `stageUsage` + `deleteStage` (`GET /stages/:id/usage`, `DELETE /stages/:id`).
+  Leads (incl. archived) move to the chosen stage in one transaction without `stage_entered`
+  events; rules using the stage are disabled (`stage_deleted`); positions compacted; last stage kept.
+* Stage names are unique per account (case / spaces ignored), checked in the routes (no DB constraint,
+  so live accounts with old duplicates still open).
+* **P3:** stage delete / rename stays owner-only when agents arrive.
+
+## PD1 phone delete (done, 2026-12-11)
+
+* `DELETE /phones/:phoneId`: refuse the lead's last number (409 `last_phone`); if the primary is
+  deleted and another number remains, promote the oldest remaining E.164 (else the oldest remaining).
+* **P3 must scope:** phone delete respects `leadScope`.
+
+## NC1 lead notes from two screens (done, 2026-12-14)
+
+* Optimistic check on notes only: clients send `notesBase`; `updateLead` merges inside the write
+  transaction (`leadNotes.ts` `mergeNotes`): unchanged → save, both appended → theirs + ours,
+  overlap → 409 `notes_conflict` (`details.currentNotes`) or `keep_both` (panel) under a marker.
+* Without `notesBase` the old replace behaviour is kept (API clients, import, merge).
+* Not a notes history/timeline: one text field still; a per-note activity log stays a possible
+  later step (would also need Phase 3 "who wrote it").
+
+## U1 import updates existing leads (done, 2026-12-15)
+
+* `POST /leads/import` takes `existing: "skip" | "update"` (default `skip`, old behaviour) and
+  `runStageRules` (opt-in, like `runNewLeadRules`). Planning is pure (`importUpdate.ts`
+  `planLeadUpdate`); writes go in 500-row transactions (`applyLeadUpdate`).
+* Fill-only: name only while `name_is_placeholder`, email / company / source / campaign only when
+  blank; different values are reported as `kept`, never overwritten. Tags are added (20 cap),
+  notes appended once (10,000 cap), stage moved only when the row names a known stage.
+* Archived and merged leads are not edited (archived ones stay in the restore offer). Two rows
+  for two numbers of one lead fold into one update.
+* Unknown stage names are reported (`unknownStageCount/Names`, per-row list) instead of silently
+  landing in the default stage.
+* Not done: per-column "overwrite" choice, clearing fields from a sheet, do-not-message column.
+
+## W1 drip days off (done, 2026-12-16)
+
+* `desk_policy.closed_weekdays` / `closed_dates` (migration 016). Applies to `kind = 'sequence'`
+  rows only; the single gate is `dripDays.ts` `nextDripOpen` (enroll, next step, claim, re-time on
+  policy save). Quiet hours keep applying on working days.
+* Not done: per-sequence "also on days off" switch, holiday calendar import, backlog-days estimate
+  that skips days off.
+
+## MO1 manual outgoing messages and SR1 per-sequence stop on reply (done, 2026-12-17)
+
+* Inbound (routes/inbound.ts): after fromMe and the contact lookup, fromMe && !knownLeadId
+  returns stored: false, reason: "outbound_unknown_contact" before lead resolution. Only
+  messages from the other person create leads.
+* sequence.stop_on_reply (migration 017, nullable; schema repair adds it on drifted databases).
+  optOut.ts stopLeadAutomation walks every active enrollment of the lead; on a reply
+  (onlyWhenStopsOnReply) it skips enrollments whose effective rule
+  (stop_on_reply ?? desk_policy.stop_sequence_on_reply ?? 1) is false, and cancels queued rows
+  per stopped enrollment. Opt-out keeps stopping all enrollments and cancelling all queued rows.
+
+## RF1 retrying a failed sequence step (done, 2026-12-17)
+
+* `retrySequence.ts` `planSequenceRetry` decides on `POST /outbound/:id/retry`: a sequence row
+  whose enrollment is `stopped` / `step_failed` reactivates that enrollment in the same
+  transaction as the re-queue, unless the lead replied after the failure (and the sequence stops
+  on reply), joined another sequence, or is archived / do-not-message. Other end reasons refuse
+  the retry (409 `sequence_ended`).
+* The ack path is unchanged: it advances any active enrollment, so a reactivated one continues.
+* Not done: Queue page hint when a retry did not resume the sequence; bulk retry.
+
+## PP1 changing a lead's primary number (done, 2026-12-18)
+
+* Queued rows carry a copy of the recipient. `primaryPhone.ts` `retargetPendingToPrimary` moves
+  the lead's waiting rows (queued, needs_approval, failed, needs_review) to the new primary
+  when `POST /leads/:leadId/phones` adds a primary or `PATCH /phones/:phoneId` makes one primary.
+  Claimed rows stay with the sender; finished rows are history. Responses add `queuedRetargeted`.
+* Not done: the lead page does not yet show `queuedRetargeted`.
+
 ## Test plan
 
 | Layer | How |

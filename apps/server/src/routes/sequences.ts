@@ -1,12 +1,10 @@
 import type { Db } from "../db.js";
 import type { FastifyPluginAsync } from "fastify";
-import { generateUlid } from "@leaddesk/shared";
+import { nextDripOpen } from "../dripDays.js";
+import { enrollmentSummaryText, generateUlid } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
-import {
-  quietHoursCover,
-  nextOpenMinute,
-  type DeskPolicy,
-} from "../policy.js";
+import { type DeskPolicy } from "../policy.js";
+import { effectiveStopOnReply } from "../optOut.js";
 
 import { invalidTemplateToken, renderTemplate, unfilledPlaceholders, type NameSource } from "../template.js";
 import { getMediaMeta, mediaMetaMap, mediaToApi, type MediaMeta } from "./media.js";
@@ -35,6 +33,27 @@ async function stepsToApi(db: Db, steps: StepRow[]) {
   return steps.map((st) => stepToApi(st, media));
 }
 
+/**
+ * Per-sequence "stop when the lead replies": the stored setting (null = follow the desk
+ * default) and what it resolves to right now.
+ */
+async function deskStopOnReply(db: Db): Promise<boolean> {
+  const p = (await db.prepare("SELECT * FROM desk_policy WHERE id = 1").get()) as DeskPolicy | undefined;
+  return Boolean(p?.stop_sequence_on_reply ?? 1);
+}
+function stopOnReplyFields(stored: unknown, deskDefault: boolean) {
+  const v = stored == null ? null : Boolean(stored);
+  return { stopOnReply: v, effectiveStopOnReply: effectiveStopOnReply(v == null ? null : v ? 1 : 0, deskDefault), deskStopOnReply: deskDefault };
+}
+/** undefined = not sent; otherwise boolean or null; false result means invalid. */
+function parseStopOnReply(v: unknown): { ok: true; value: boolean | null } | { ok: false } {
+  if (v === null || typeof v === "boolean") return { ok: true, value: v };
+  return { ok: false };
+}
+const STOP_ON_REPLY_INVALID = {
+  error: { code: "validation", message: "stopOnReply must be true, false or null (null = use the desk default).", details: {} },
+};
+
 function placeholderWarnings(steps: { position: number; body: string }[]): string[] {
   const out: string[] = [];
   for (const st of steps) {
@@ -54,6 +73,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     await requireOperatorSession(request, reply);
     const db = app.db;
 
+    const deskDefault = await deskStopOnReply(db);
     const rows = await db.prepare(`
       SELECT
         s.*,
@@ -69,6 +89,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         enabled: Boolean(r.enabled),
         stepCount: r.step_count,
         noReplyWaitHours: r.no_reply_wait_hours ?? 48,
+        ...stopOnReplyFields(r.stop_on_reply, deskDefault),
         updatedAt: new Date(r.updated_at).toISOString(),
       })),
     });
@@ -77,7 +98,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
   // POST /sequences
   app.post("/sequences", async (request, reply) => {
     await requireOperatorSession(request, reply);
-    const body = (request.body ?? {}) as { name?: string; noReplyWaitHours?: unknown };
+    const body = (request.body ?? {}) as { name?: string; noReplyWaitHours?: unknown; stopOnReply?: unknown };
 
     if (!body.name || !body.name.trim()) {
       return reply.code(400).send({
@@ -91,20 +112,28 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
+    let stopOnReply: boolean | null = null;
+    if (body.stopOnReply !== undefined) {
+      const parsed = parseStopOnReply(body.stopOnReply);
+      if (!parsed.ok) return reply.code(400).send(STOP_ON_REPLY_INVALID);
+      stopOnReply = parsed.value;
+    }
+
     const id = generateUlid("seq");
     const now = Date.now();
     const name = body.name.trim();
 
     await app.db.prepare(`
-      INSERT INTO sequence (id, name, enabled, no_reply_wait_hours, created_at, updated_at)
-      VALUES (?, ?, 1, ?, ?, ?)
-    `).run(id, name, wait, now, now);
+      INSERT INTO sequence (id, name, enabled, no_reply_wait_hours, stop_on_reply, created_at, updated_at)
+      VALUES (?, ?, 1, ?, ?, ?, ?)
+    `).run(id, name, wait, stopOnReply == null ? null : stopOnReply ? 1 : 0, now, now);
 
     return reply.code(201).send({
       id,
       name,
       enabled: true,
       noReplyWaitHours: wait,
+      ...stopOnReplyFields(stopOnReply, await deskStopOnReply(app.db)),
       steps: [],
       createdAt: new Date(now).toISOString(),
       updatedAt: new Date(now).toISOString(),
@@ -135,6 +164,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: seq.name,
       enabled: Boolean(seq.enabled),
       noReplyWaitHours: seq.no_reply_wait_hours ?? 48,
+      ...stopOnReplyFields(seq.stop_on_reply, await deskStopOnReply(db)),
       steps: await stepsToApi(db, steps),
       warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),
@@ -146,7 +176,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
   app.patch("/sequences/:sequenceId", async (request, reply) => {
     await requireOperatorSession(request, reply);
     const { sequenceId } = request.params as { sequenceId: string };
-    const body = (request.body ?? {}) as { name?: string; enabled?: boolean; noReplyWaitHours?: unknown };
+    const body = (request.body ?? {}) as { name?: string; enabled?: boolean; noReplyWaitHours?: unknown; stopOnReply?: unknown };
     const db = app.db;
 
     const seq = await db.prepare("SELECT * FROM sequence WHERE id = ?").get(sequenceId) as any;
@@ -172,14 +202,20 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     const newName = body.name !== undefined ? body.name.trim().slice(0, 200) : seq.name;
     const newEnabled = body.enabled !== undefined ? (body.enabled ? 1 : 0) : seq.enabled;
     const newWait = body.noReplyWaitHours !== undefined ? (body.noReplyWaitHours as number) : seq.no_reply_wait_hours ?? 48;
+    let newStop: number | null = seq.stop_on_reply ?? null;
+    if (body.stopOnReply !== undefined) {
+      const parsed = parseStopOnReply(body.stopOnReply);
+      if (!parsed.ok) return reply.code(400).send(STOP_ON_REPLY_INVALID);
+      newStop = parsed.value == null ? null : parsed.value ? 1 : 0;
+    }
     const now = Date.now();
 
     await db.transaction(async () => {
       await db.prepare(`
         UPDATE sequence
-        SET name = ?, enabled = ?, no_reply_wait_hours = ?, updated_at = ?
+        SET name = ?, enabled = ?, no_reply_wait_hours = ?, stop_on_reply = ?, updated_at = ?
         WHERE id = ?
-      `).run(newName, newEnabled, newWait, now, sequenceId);
+      `).run(newName, newEnabled, newWait, newStop, now, sequenceId);
       // Rules that start this sequence cannot work while it is off: turn them off and say why.
       if (seq.enabled && !newEnabled) await disableRulesForSequence(db, sequenceId, "sequence_disabled", now);
     });
@@ -191,6 +227,7 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       name: newName,
       enabled: Boolean(newEnabled),
       noReplyWaitHours: newWait,
+      ...stopOnReplyFields(newStop, await deskStopOnReply(db)),
       steps: await stepsToApi(db, steps),
       warnings: placeholderWarnings(steps),
       createdAt: new Date(seq.created_at).toISOString(),
@@ -410,14 +447,22 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const body = (request.body ?? {}) as { leadId?: string };
+    const body = (request.body ?? {}) as { leadId?: string; startAtStep?: unknown };
     if (typeof body.leadId !== "string" || !body.leadId) {
       return reply.code(400).send({
         error: { code: "validation", message: "leadId is required.", details: {} },
       });
     }
+    const startAt = parseStartAtStep(body.startAtStep);
+    if (startAt === "invalid") {
+      return reply.code(400).send({
+        error: { code: "validation", message: "startAtStep must be a whole number from 1.", details: {} },
+      });
+    }
 
-    const result = await enrollLeadInSequence(app.db, sequenceId, body.leadId, idempotencyKey);
+    const result = await enrollLeadInSequence(app.db, sequenceId, body.leadId, idempotencyKey, {
+      startAtPosition: startAt,
+    });
     return reply.code(result.code).send(result.body);
   });
 
@@ -443,11 +488,15 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
     const sql = `
       SELECT
         e.*,
-        s.name as sequence_name
+        s.name as sequence_name,
+        st.position as step_position,
+        (SELECT COUNT(*) FROM sequence_step x WHERE x.sequence_id = e.sequence_id) as total_steps,
+        (SELECT COUNT(*) FROM outbound_queue o WHERE o.enrollment_id = e.id AND o.status = 'sent') as steps_sent
       FROM sequence_enrollment e
       JOIN sequence s ON s.id = e.sequence_id
+      LEFT JOIN sequence_step st ON st.id = e.current_step_id
       ${whereClause}
-      ORDER BY e.started_at DESC
+      ORDER BY e.started_at DESC, e.id DESC
     `;
 
     const rows = await db.prepare(sql).all(...params) as any[];
@@ -462,6 +511,18 @@ export const sequencesRoutes: FastifyPluginAsync = async (app) => {
         currentStepId: r.current_step_id,
         startedAt: new Date(r.started_at).toISOString(),
         stoppedAt: r.stopped_at ? new Date(r.stopped_at).toISOString() : null,
+        // N18: why it ended, so a drip that stopped (lead replied, STOP, ...) does not just vanish.
+        stopReason: r.stop_reason ?? null,
+        completedAt: r.status === "completed" && r.stopped_at ? new Date(r.stopped_at).toISOString() : null,
+        stepNumber: r.step_position == null ? null : Number(r.step_position) + 1,
+        totalSteps: Number(r.total_steps ?? 0),
+        stepsSent: Number(r.steps_sent ?? 0),
+        summary: enrollmentSummaryText({
+          status: r.status,
+          stopReason: r.stop_reason ?? null,
+          stepsSent: Number(r.steps_sent ?? 0),
+          totalSteps: Number(r.total_steps ?? 0),
+        }),
         // Automation rules: every step sent, waiting to see if the lead replies (still "active").
         waitingForReplyUntil:
           r.status === "active" && r.no_reply_due_at ? new Date(r.no_reply_due_at).toISOString() : null,
@@ -553,6 +614,19 @@ export interface EnrollOptions {
   sourceRuleId?: string | null;
   /** claim_priority for the first step (Welcome jumps ahead of older drip; still kind 'sequence'). */
   claimPriority?: number | null;
+  /**
+   * Re-enroll helper: begin at this step (0-based position; 1 = "Day 1"). That step goes out as
+   * soon as the send rules allow (its own delay is skipped); later steps keep their gaps.
+   */
+  startAtPosition?: number | null;
+}
+
+/** Body field startAtStep (1-based) -> 0-based position; undefined when not given. */
+export function parseStartAtStep(v: unknown): number | undefined | "invalid" {
+  if (v === undefined || v === null || v === "") return undefined;
+  const n = typeof v === "string" ? Number(v) : v;
+  if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 1000) return "invalid";
+  return n - 1;
 }
 
 export async function enrollLeadInSequence(
@@ -585,8 +659,14 @@ export async function enrollLeadInSequence(
     });
   }
 
-  const step0 = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? AND position = 0").get(sequenceId) as any;
+  const startPosition = opts.startAtPosition ?? 0;
+  const step0 = await db.prepare("SELECT * FROM sequence_step WHERE sequence_id = ? AND position = ?").get(sequenceId, startPosition) as any;
   if (!step0) {
+    if (startPosition > 0) {
+      return res(400, {
+        error: { code: "invalid_step", message: `This sequence has no step ${startPosition + 1}.`, details: {} },
+      });
+    }
     return res(409, {
       error: { code: "no_steps", message: "Sequence has no steps configured.", details: {} },
     });
@@ -631,11 +711,10 @@ export async function enrollLeadInSequence(
   const operator = await db.prepare("SELECT timezone FROM operator LIMIT 1").get() as { timezone: string } | undefined;
   const tz = operator?.timezone || "UTC";
 
-  const earliestDueAt = now + (step0.delay_seconds * 1000);
-  let dueAt = earliestDueAt;
-  if (quietHoursCover(earliestDueAt, policy, tz)) {
-    dueAt = nextOpenMinute(earliestDueAt, policy, tz);
-  }
+  // Resuming later in the sequence: the chosen step goes out now (subject to quiet hours/caps).
+  const earliestDueAt = now + (startPosition > 0 ? 0 : step0.delay_seconds * 1000);
+  // Quiet hours, weekly off days and holidays (W1) move a drip message to the next open minute.
+  const dueAt = nextDripOpen(earliestDueAt, policy, tz);
 
   const concreteBody = renderStepBody(step0.body, lead, policy.name_fallback);
   const enrollmentId = generateUlid("enr");
@@ -695,5 +774,6 @@ export async function enrollLeadInSequence(
     status: "active",
     currentStepId: step0.id,
     startedAt: new Date(now).toISOString(),
+    ...(startPosition > 0 ? { startAtStep: startPosition + 1 } : {}),
   });
 }

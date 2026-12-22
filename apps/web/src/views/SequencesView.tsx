@@ -2,6 +2,14 @@ import { useEffect, useRef, useState } from "react";
 import { apiRequest } from "../api.js";
 import { generateUlid } from "@leaddesk/shared";
 import { Link } from "../router.js";
+import {
+  delayToInput,
+  formatDelay,
+  inputToDelaySeconds,
+  maxForUnit,
+  switchUnit,
+  type DelayUnit,
+} from "../sequenceDelay.js";
 
 /** The bits of an automation rule this page needs for "Used by rules". */
 interface RuleRef {
@@ -19,6 +27,9 @@ interface SequenceSummary {
   name: string;
   enabled: boolean;
   stepCount: number;
+  /** null = follows the desk default (Settings → Stop the sequence when the customer replies). */
+  stopOnReply?: boolean | null;
+  effectiveStopOnReply?: boolean;
   updatedAt: string;
 }
 
@@ -36,6 +47,9 @@ interface SequenceStep {
   position: number;
   delaySeconds: number;
   body: string;
+  /** SD1: editor-only duration text + Hours/Days unit (never sent to the API). */
+  delayValue?: string;
+  delayUnit?: DelayUnit;
   mediaId?: string | null;
   media?: StepMedia | null;
 }
@@ -159,6 +173,9 @@ interface SequenceDetail {
   enabled: boolean;
   /** Hours after the last step before "finished with no reply" rules fire. */
   noReplyWaitHours?: number;
+  stopOnReply?: boolean | null;
+  effectiveStopOnReply?: boolean;
+  deskStopOnReply?: boolean;
   steps: SequenceStep[];
   /** e.g. "Step 5 still has [price list]…" (server checks the saved text). */
   warnings?: string[];
@@ -210,7 +227,7 @@ async function fetchAllLeads(): Promise<LeadOption[]> {
 }
 
 const DELAY_PRESETS = [
-  { label: "Immediate (0s)", seconds: 0 },
+  { label: "Immediate", seconds: 0 },
   { label: "1 Hour", seconds: 3600 },
   { label: "4 Hours", seconds: 14400 },
   { label: "1 Day (24h)", seconds: 86400 },
@@ -246,12 +263,10 @@ const SEQUENCE_TEMPLATES = [
   },
 ];
 
-function formatDelay(seconds: number): string {
-  if (seconds <= 0) return "Send immediately on enroll";
-  if (seconds < 3600) return `Wait ${Math.round(seconds / 60)} mins`;
-  if (seconds < 86400) return `Wait ${Math.round(seconds / 3600)} hrs`;
-  const days = seconds / 86400;
-  return `Wait ${days === 1 ? "1 day" : `${days.toFixed(days % 1 === 0 ? 0 : 1)} days`}`;
+/** SD1: attach the Hours / Days editor state for a step loaded from the API. */
+function withDelayInput<T extends { delaySeconds: number }>(s: T): T & { delayValue: string; delayUnit: DelayUnit } {
+  const d = delayToInput(s.delaySeconds);
+  return { ...s, delayValue: d.value, delayUnit: d.unit };
 }
 
 export function SequencesView() {
@@ -275,6 +290,14 @@ export function SequencesView() {
   // New sequence modal
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [newSeqName, setNewSeqName] = useState("");
+  useEffect(() => {
+    apiRequest<{ stopSequenceOnReply?: boolean }>("/api/v1/desk-policy")
+      .then((p) => setNewSeqDeskDefault(p.stopSequenceOnReply ?? true))
+      .catch(() => setNewSeqDeskDefault(true));
+  }, [showCreateModal]);
+  const [newSeqStopOnReply, setNewSeqStopOnReply] = useState(true);
+  const [stopReplyMsg, setStopReplyMsg] = useState<string | null>(null);
+  const [savingStopReply, setSavingStopReply] = useState(false);
   const [selectedTemplateIndex, setSelectedTemplateIndex] = useState<number | null>(null);
   const [creatingSeq, setCreatingSeq] = useState(false);
 
@@ -326,9 +349,10 @@ export function SequencesView() {
     try {
       const detail = await apiRequest<SequenceDetail>(`/api/v1/sequences/${id}`);
       setSelectedSeq(detail);
+      setStopReplyMsg(null);
       setWaitDraft(String(detail.noReplyWaitHours ?? 48));
       setWaitMsg(null);
-      setStepsDraft(detail.steps.map((s, idx) => ({ ...s, position: idx })));
+      setStepsDraft(detail.steps.map((s, idx) => withDelayInput({ ...s, position: idx })));
       setStepsError(null);
       setStepsSuccess(null);
     } catch (err: unknown) {
@@ -345,6 +369,9 @@ export function SequencesView() {
     }
   }, [selectedSeqId]);
 
+  // Desk default, read from the list (every item carries the resolved value of a NULL setting).
+  const [newSeqDeskDefault, setNewSeqDeskDefault] = useState(true);
+
   const handleCreateSequence = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newSeqName.trim()) return;
@@ -352,7 +379,12 @@ export function SequencesView() {
     try {
       const created = await apiRequest<SequenceDetail>("/api/v1/sequences", {
         method: "POST",
-        body: JSON.stringify({ name: newSeqName.trim() }),
+        // Left as the desk default shows it: keep NULL so the sequence keeps following Settings.
+        body: JSON.stringify(
+          newSeqStopOnReply !== newSeqDeskDefault
+            ? { name: newSeqName.trim(), stopOnReply: newSeqStopOnReply }
+            : { name: newSeqName.trim() }
+        ),
       });
 
       // If user selected a starter template, save its steps immediately
@@ -365,6 +397,7 @@ export function SequencesView() {
       }
 
       setNewSeqName("");
+      setNewSeqStopOnReply(true);
       setSelectedTemplateIndex(null);
       setShowCreateModal(false);
       await loadData();
@@ -427,6 +460,10 @@ export function SequencesView() {
       {
         position: prev.length,
         delaySeconds: defaultDelay,
+        ...(() => {
+          const d = delayToInput(defaultDelay);
+          return { delayValue: d.value, delayUnit: d.unit };
+        })(),
         body: "",
       },
     ]);
@@ -487,7 +524,7 @@ export function SequencesView() {
         }
       );
       setSelectedSeq(updated);
-      setStepsDraft(updated.steps.map((s, idx) => ({ ...s, position: idx })));
+      setStepsDraft(updated.steps.map((s, idx) => withDelayInput({ ...s, position: idx })));
       setSequences((prev) =>
         prev.map((s) => (s.id === selectedSeqId ? { ...s, stepCount: updated.steps.length } : s))
       );
@@ -603,7 +640,10 @@ export function SequencesView() {
                 Workflows ({filteredSequences.length})
               </h2>
               <button
-                onClick={() => setShowCreateModal(true)}
+                onClick={() => {
+                  setNewSeqStopOnReply(newSeqDeskDefault);
+                  setShowCreateModal(true);
+                }}
                 className="text-xs text-emerald-600 dark:text-emerald-400 hover:underline font-bold transition-colors"
               >
                 + Add Flow
@@ -656,6 +696,14 @@ export function SequencesView() {
                             </span>
                             <span>·</span>
                             <span>{new Date(s.updatedAt).toLocaleDateString()}</span>
+                            {s.effectiveStopOnReply === false && (
+                              <span
+                                className="px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-900 text-xs font-semibold"
+                                title="This sequence keeps sending its next steps even after the lead replies. A STOP from the lead still ends it."
+                              >
+                                Continues on reply
+                              </span>
+                            )}
                           </div>
                         </div>
 
@@ -758,6 +806,48 @@ export function SequencesView() {
                 </div>
               </div>
 
+              <div className="px-6 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-600 dark:text-slate-300">
+                <label className="flex items-center gap-2 font-semibold cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="w-4 h-4 rounded"
+                    checked={selectedSeq.effectiveStopOnReply ?? true}
+                    disabled={savingStopReply}
+                    onChange={async (e) => {
+                      const value = e.target.checked;
+                      setSavingStopReply(true);
+                      setStopReplyMsg(null);
+                      try {
+                        const updated = await apiRequest<SequenceDetail>(`/api/v1/sequences/${selectedSeq.id}`, {
+                          method: "PATCH",
+                          body: JSON.stringify({ stopOnReply: value }),
+                        });
+                        setSelectedSeq((prev) =>
+                          prev && prev.id === updated.id
+                            ? { ...prev, stopOnReply: updated.stopOnReply ?? value, effectiveStopOnReply: updated.effectiveStopOnReply ?? value, deskStopOnReply: updated.deskStopOnReply }
+                            : prev
+                        );
+                        setSequences((prev) =>
+                          prev.map((q) => (q.id === updated.id ? { ...q, stopOnReply: updated.stopOnReply ?? value, effectiveStopOnReply: updated.effectiveStopOnReply ?? value } : q))
+                        );
+                        setStopReplyMsg("Saved.");
+                      } catch (err: unknown) {
+                        setStopReplyMsg((err as { message?: string }).message || "Could not save.");
+                      } finally {
+                        setSavingStopReply(false);
+                      }
+                    }}
+                  />
+                  Stop sequence when lead replies
+                </label>
+                <span className="text-slate-500">
+                  {(selectedSeq.effectiveStopOnReply ?? true)
+                    ? "A reply from the lead ends this sequence and cancels its queued messages."
+                    : "This sequence keeps sending its next steps after the lead replies. A STOP from the lead still ends it."}
+                  {selectedSeq.stopOnReply == null && ` Follows the desk default in Settings (${(selectedSeq.deskStopOnReply ?? true) ? "on" : "off"}).`}
+                </span>
+                {stopReplyMsg && <span role="status" className="text-slate-500">{stopReplyMsg}</span>}
+              </div>
               <SequenceRulesStrip
                 seq={selectedSeq}
                 rules={rulesUsing(rules, selectedSeq.id)}
@@ -833,7 +923,7 @@ export function SequencesView() {
                               <button
                                 key={preset.label}
                                 type="button"
-                                onClick={() => handleStepChange(idx, { delaySeconds: preset.seconds })}
+                                onClick={() => handleStepChange(idx, withDelayInput({ delaySeconds: preset.seconds }))}
                                 className={`px-2.5 py-1 rounded-lg text-xs font-semibold transition-all ${
                                   step.delaySeconds === preset.seconds
                                     ? "bg-emerald-600 text-white shadow-xs"
@@ -843,22 +933,66 @@ export function SequencesView() {
                                 {preset.label}
                               </button>
                             ))}
-                            {/* Custom seconds input */}
-                            <div className="flex items-center gap-1 ml-1.5">
-                              <input
-                                type="number"
-                                min="0"
-                                max="2592000"
-                                value={step.delaySeconds}
-                                onChange={(e) =>
-                                  handleStepChange(idx, {
-                                    delaySeconds: Math.max(0, parseInt(e.target.value, 10) || 0),
-                                  })
-                                }
-                                className="w-20 p-1 border rounded-lg text-xs font-mono text-center outline-none focus:border-emerald-500 bg-white dark:bg-slate-700 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white"
-                              />
-                              <span className="text-xs text-slate-500 dark:text-slate-400 font-mono">sec</span>
-                            </div>
+                            {/* SD1: custom duration in hours or days (no seconds) */}
+                            {(() => {
+                              const fallback = delayToInput(step.delaySeconds);
+                              const unit: DelayUnit = step.delayUnit ?? fallback.unit;
+                              const value = step.delayValue ?? fallback.value;
+                              return (
+                                <div className="flex items-center gap-1.5 ml-1.5">
+                                  <span className="text-xs text-slate-500 dark:text-slate-400">Custom:</span>
+                                  <input
+                                    type="number"
+                                    min="0"
+                                    max={maxForUnit(unit)}
+                                    step={unit === "days" ? "0.5" : "1"}
+                                    inputMode="decimal"
+                                    aria-label={`Step ${idx + 1} delay in ${unit}`}
+                                    value={value}
+                                    onChange={(e) => {
+                                      const text = e.target.value;
+                                      handleStepChange(idx, {
+                                        delayValue: text,
+                                        delayUnit: unit,
+                                        delaySeconds: inputToDelaySeconds(text, unit),
+                                      });
+                                    }}
+                                    onBlur={() => {
+                                      if (value.trim() === "") handleStepChange(idx, { delayValue: "0", delaySeconds: 0 });
+                                    }}
+                                    className="w-20 p-1 border rounded-lg text-xs font-mono text-center outline-none focus:border-emerald-500 bg-white dark:bg-slate-700 border-slate-300 dark:border-slate-600 text-slate-900 dark:text-white"
+                                  />
+                                  <div
+                                    role="group"
+                                    aria-label={`Step ${idx + 1} delay unit`}
+                                    className="inline-flex rounded-lg border border-slate-300 dark:border-slate-600 overflow-hidden"
+                                  >
+                                    {(["hours", "days"] as const).map((u) => (
+                                      <button
+                                        key={u}
+                                        type="button"
+                                        aria-pressed={unit === u}
+                                        onClick={() => {
+                                          const next = switchUnit({ value, unit }, u);
+                                          handleStepChange(idx, {
+                                            delayValue: next.value,
+                                            delayUnit: next.unit,
+                                            delaySeconds: inputToDelaySeconds(next.value, next.unit),
+                                          });
+                                        }}
+                                        className={`px-2.5 py-1 text-xs font-semibold transition-all ${
+                                          unit === u
+                                            ? "bg-emerald-600 text-white"
+                                            : "bg-white dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-600"
+                                        }`}
+                                      >
+                                        {u === "hours" ? "Hours" : "Days"}
+                                      </button>
+                                    ))}
+                                  </div>
+                                </div>
+                              );
+                            })()}
                           </div>
                         </div>
                       </div>
@@ -1320,6 +1454,21 @@ export function SequencesView() {
                   autoFocus
                 />
               </div>
+
+              <label className="flex items-start gap-3 cursor-pointer text-sm">
+                <input
+                  type="checkbox"
+                  checked={newSeqStopOnReply}
+                  onChange={(e) => setNewSeqStopOnReply(e.target.checked)}
+                  className="w-4 h-4 rounded mt-0.5"
+                />
+                <span>
+                  <span className="font-bold block">Stop sequence when lead replies</span>
+                  <span className="text-xs text-slate-500 dark:text-slate-400">
+                    Turn off to keep sending this sequence's next steps after the lead replies. A STOP from the lead always ends it.
+                  </span>
+                </span>
+              </label>
 
               {/* Starter Templates Picker */}
               <div>

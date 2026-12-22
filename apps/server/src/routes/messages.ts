@@ -1,4 +1,5 @@
 import type { FastifyPluginAsync } from "fastify";
+import { displayMessageBody, looksLikeBase64Media } from "@leaddesk/shared";
 import { requireOperatorSession } from "../auth.js";
 
 export const messagesRoutes: FastifyPluginAsync = async (app) => {
@@ -45,7 +46,9 @@ export const messagesRoutes: FastifyPluginAsync = async (app) => {
         leadId: r.lead_id,
         direction: r.direction,
         waMessageId: r.wa_message_id,
-        body: r.body,
+        // N16: rows stored before the fix may hold a base64 photo; show "📷 Photo" instead.
+        body: displayMessageBody(r.body, r.media_type),
+        mediaType: r.media_type ?? looksLikeBase64Media(r.body) ?? null,
         fromMe: Boolean(r.from_me),
         waTimestamp: new Date(r.wa_timestamp).toISOString(),
         aiState: r.ai_state,

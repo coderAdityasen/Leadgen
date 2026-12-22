@@ -338,8 +338,33 @@ export function SequenceCell({ lead }: { lead: LeadCard }) {
     );
   }
 
+  const last = lead.lastEnrollment ?? null;
+  const resumeAt = last ? resumeStep(last) : null;
+  const lastSeqEnabled = last ? enabled.some((s) => s.id === last.sequenceId) : false;
+
   return (
     <div className="flex flex-col gap-1.5">
+      {last && (
+        <div className="text-[12.5px] leading-snug text-slate-600 dark:text-slate-400">
+          <span className="font-semibold text-slate-700 dark:text-slate-300">{last.sequenceName}:</span>{" "}
+          <span title={last.stoppedAt ? new Date(last.stoppedAt).toLocaleString() : undefined}>{last.summary}</span>
+          {resumeAt && lastSeqEnabled && (
+            <button
+              type="button"
+              disabled={busy}
+              className="ml-2 text-[12px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400 disabled:opacity-50"
+              onClick={async () => {
+                if (!window.confirm(`Resume "${last.sequenceName}" for ${lead.displayName} at step ${resumeAt}? It goes out now.`)) return;
+                setBusy(true);
+                await actions.startSequence(lead, last.sequenceId, resumeAt);
+                setBusy(false);
+              }}
+            >
+              Resume at step {resumeAt}
+            </button>
+          )}
+        </div>
+      )}
       <select
         className="crm-ctl max-w-[220px]"
         value=""
@@ -363,6 +388,14 @@ export function SequenceCell({ lead }: { lead: LeadCard }) {
       {lead.nextMessage && <NextMessage lead={lead} />}
     </div>
   );
+}
+
+/** Step to resume at after a stop (null when finished, opted out or not allowed to message). */
+export function resumeStep(last: NonNullable<LeadCard["lastEnrollment"]>): number | null {
+  if (last.status === "completed") return null;
+  if (last.stopReason === "opted_out" || last.stopReason === "do_not_message" || last.stopReason === "archived") return null;
+  const next = last.stepsSent + 1;
+  return next >= 2 && next <= last.totalSteps ? next : null;
 }
 
 function NextMessage({ lead }: { lead: LeadCard }) {

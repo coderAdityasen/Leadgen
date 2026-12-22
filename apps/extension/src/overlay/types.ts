@@ -43,6 +43,8 @@ export interface PanelActions {
   setCreateStage(stageId: string): void;
   patchLead(patch: Record<string, unknown>, field?: string): void;
   enroll(): void;
+  /** Re-enroll after a stop, starting at a later step (1-based). */
+  resumeSequence(sequenceId: string, startAtStep: number): void;
   selectSequence(sequenceId: string): void;
   cancelEnrollment(): void;
   setConfirmStop(on: boolean): void;

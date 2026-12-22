@@ -13,6 +13,7 @@ import {
   type DeskPolicy,
   type OutboundCandidate,
 } from "./policy.js";
+import { dayOffReason, nextDripOpen } from "./dripDays.js";
 
 export interface OutboundQueueRow {
   id: string;
@@ -237,6 +238,16 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
         continue;
       }
 
+      // W1: a drip message never goes on a weekly off day or holiday (desk timezone). It moves to
+      // the next open working minute; manual, scheduled and AI-reply rows are not held.
+      if (candidate.kind === "sequence" && !candidate.allow_during_quiet_hours && dayOffReason(nowMs, policy, timezone)) {
+        const open = nextDripOpen(nowMs, policy, timezone);
+        await db.prepare("UPDATE outbound_queue SET due_at = ? WHERE id = ?").run(open, candidate.id);
+        soonest = Math.min(soonest, open - nowMs);
+        reason = "quiet_hours";
+        continue;
+      }
+
       const nowInQuiet = quietHoursCover(nowMs, policy, timezone);
       const dueInQuiet = quietHoursCover(candidate.due_at, policy, timezone);
 
@@ -257,7 +268,9 @@ export async function claimNext(db: Db, deviceId: string, nowMs: number) {
           continue;
         }
 
-        const rolled = nextOpenMinute(candidate.earliest_due_at, policy, timezone);
+        const rolled = candidate.kind === "sequence"
+          ? nextDripOpen(candidate.earliest_due_at, policy, timezone)
+          : nextOpenMinute(candidate.earliest_due_at, policy, timezone);
         if (rolled > nowMs) {
           await db.prepare("UPDATE outbound_queue SET due_at = ? WHERE id = ?").run(rolled, candidate.id);
           soonest = Math.min(soonest, rolled - nowMs);

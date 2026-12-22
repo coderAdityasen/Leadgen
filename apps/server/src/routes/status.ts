@@ -2,6 +2,7 @@ import type { FastifyPluginAsync } from "fastify";
 import { requireOperatorSession } from "../auth.js";
 import type { DeskPolicy } from "../policy.js";
 import { effectiveAi } from "../aiCredits.js";
+import { dripDayStatus } from "../dripDays.js";
 
 export const statusRoutes: FastifyPluginAsync = async (app) => {
   // GET /status
@@ -152,6 +153,8 @@ export const statusRoutes: FastifyPluginAsync = async (app) => {
       backlogDays: automatedCap > 0 ? Math.ceil(queuedAutomated / automatedCap) : null,
       backlogWarning: automatedCap > 0 && queuedAutomated > 3 * automatedCap,
     };
+    // W1: drips off today (weekly off / holiday) and when they start again.
+    const dripDays = policy ? dripDayStatus(now, policy, tz) : null;
 
     // 6. AI metrics
     const aiSettings = await db
@@ -254,6 +257,7 @@ export const statusRoutes: FastifyPluginAsync = async (app) => {
       queue,
       caps,
       automation,
+      dripDays,
       ai,
       killSwitch,
       red,

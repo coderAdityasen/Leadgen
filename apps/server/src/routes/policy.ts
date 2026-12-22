@@ -4,6 +4,8 @@ import type { DeskPolicy } from "../policy.js";
 import { splitKeywords, normalizeKeywordList, effectiveOptOutKeywords, DEFAULT_OPT_OUT_KEYWORDS, DEFAULT_OPT_IN_KEYWORDS } from "../optOut.js";
 import { canonicalSource } from "../leadSource.js";
 import { DEFAULT_NAME_FALLBACK, normalizeNameFallback } from "../template.js";
+import { normalizeClosedDates, normalizeClosedWeekdays, parseClosedDates, parseClosedWeekdays, MAX_CLOSED_DATES } from "../dripDays.js";
+import { retimeQueuedDrips } from "../dripRetime.js";
 
 function isValidHHMM(time: string): boolean {
   return /^([01]\d|2[0-3]):([0-5]\d)$/.test(time);
@@ -30,6 +32,9 @@ function formatPolicy(row: DeskPolicy) {
     defaultInboundSource: row.default_inbound_source ?? null,
     nameFallback: row.name_fallback ?? DEFAULT_NAME_FALLBACK,
     automationRulesPaused: Boolean(row.automation_rules_paused),
+    // W1: drip days off (0 = Sunday … 6 = Saturday; holiday dates YYYY-MM-DD in the desk timezone).
+    closedWeekdays: parseClosedWeekdays(row.closed_weekdays),
+    closedDates: parseClosedDates(row.closed_dates),
     sendingKillSwitch,
     aiKillSwitch,
   };
@@ -62,7 +67,30 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       defaultInboundSource?: string | null;
       nameFallback?: string;
       automationRulesPaused?: boolean;
+      closedWeekdays?: number[];
+      closedDates?: string[];
     };
+
+    let closedWeekdays: string | undefined;
+    if (body.closedWeekdays !== undefined) {
+      const v = normalizeClosedWeekdays(body.closedWeekdays);
+      if (v === null) {
+        return reply.code(400).send({
+          error: { code: "validation", message: "closedWeekdays must be an array of weekday numbers 0-6 (0 = Sunday), at most 6 days.", details: {} },
+        });
+      }
+      closedWeekdays = v.join(",");
+    }
+    let closedDates: string | undefined;
+    if (body.closedDates !== undefined) {
+      const v = normalizeClosedDates(body.closedDates);
+      if (v === null) {
+        return reply.code(400).send({
+          error: { code: "validation", message: `closedDates must be an array of real dates YYYY-MM-DD, at most ${MAX_CLOSED_DATES}.`, details: {} },
+        });
+      }
+      closedDates = v.join(",");
+    }
 
     let nameFallback: string | undefined;
     if (body.nameFallback !== undefined) {
@@ -210,6 +238,8 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
         default_inbound_source = ?,
         name_fallback = ?,
         automation_rules_paused = ?,
+        closed_weekdays = ?,
+        closed_dates = ?,
         updated_at = ?
       WHERE id = 1
     `).run(
@@ -228,10 +258,25 @@ export const policyRoutes: FastifyPluginAsync = async (app) => {
       defaultInboundSource !== undefined ? defaultInboundSource : current.default_inbound_source ?? null,
       nameFallback ?? current.name_fallback ?? DEFAULT_NAME_FALLBACK,
       body.automationRulesPaused !== undefined ? (body.automationRulesPaused ? 1 : 0) : current.automation_rules_paused ?? 0,
+      closedWeekdays ?? current.closed_weekdays ?? "",
+      closedDates ?? current.closed_dates ?? "",
       now
     );
 
     const updated = await app.db.prepare("SELECT * FROM desk_policy WHERE id = 1").get() as DeskPolicy;
-    return reply.code(200).send(formatPolicy(updated));
+    // W1: days off (or quiet hours) changed -> drips already queued for a day now off move to the
+    // next open working minute, so they don't sit on Sunday and expire in the catch-up sweep.
+    let dripsRetimed = 0;
+    if (
+      (updated.closed_weekdays ?? "") !== (current.closed_weekdays ?? "") ||
+      (updated.closed_dates ?? "") !== (current.closed_dates ?? "") ||
+      updated.quiet_hours_enabled !== current.quiet_hours_enabled ||
+      updated.quiet_start !== current.quiet_start ||
+      updated.quiet_end !== current.quiet_end
+    ) {
+      const operator = await app.db.prepare("SELECT timezone FROM operator LIMIT 1").get() as { timezone: string } | undefined;
+      dripsRetimed = await retimeQueuedDrips(app.db, updated, operator?.timezone || "UTC", now);
+    }
+    return reply.code(200).send({ ...formatPolicy(updated), dripsRetimed });
   });
 };
